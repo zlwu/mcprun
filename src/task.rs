@@ -530,15 +530,15 @@ impl TaskManager {
         elapsed: Duration,
     ) {
         let badge = match status {
-            TaskStatus::Done => self.logger.green("✓ 完成  "),
-            TaskStatus::Failed => self.logger.red("✗ 失败  "),
-            TaskStatus::Cancelled => self.logger.dim("○ 取消  "),
-            _ => self.logger.dim("• 状态  "),
+            TaskStatus::Done => self.logger.green("✓ done  "),
+            TaskStatus::Failed => self.logger.red("✗ failed"),
+            TaskStatus::Cancelled => self.logger.dim("○ cancel"),
+            _ => self.logger.dim("• state "),
         };
         let err_suffix = match error {
             Some(e) => format!(
                 " · {}",
-                self.logger.red(&format!("错误={:?}", short_preview(e, 80)))
+                self.logger.red(&format!("error={:?}", short_preview(e, 80)))
             ),
             None => String::new(),
         };
@@ -548,7 +548,7 @@ impl TaskManager {
             self.logger.dim(&format!("#{seq:<3}")),
             self.logger.bold("shell       "),
             self.logger.dim(&format!(
-                "退出码={exit_code} · 耗时={}",
+                "exit={exit_code} · elapsed={}",
                 format_duration_brief(elapsed)
             )),
             err_suffix

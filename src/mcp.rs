@@ -131,7 +131,7 @@ impl McpDispatcher {
     async fn call_tool(&self, name: &str, raw_args: Option<Value>) -> (String, bool) {
         let args = raw_args.unwrap_or(Value::Null);
         match name {
-            "run_command" => self.call_run_command(args).await,
+            "run_cmd" => self.call_run_cmd(args).await,
             "get_task_status" => self.call_get_task_status(args).await,
             "cancel_task" => self.call_cancel_task(args).await,
             "list_tasks" => self.call_list_tasks(args).await,
@@ -139,7 +139,7 @@ impl McpDispatcher {
         }
     }
 
-    async fn call_run_command(&self, args: Value) -> (String, bool) {
+    async fn call_run_cmd(&self, args: Value) -> (String, bool) {
         #[derive(Deserialize)]
         struct Args {
             command: String,
@@ -154,7 +154,7 @@ impl McpDispatcher {
         }
         let parsed: Args = match serde_json::from_value(args) {
             Ok(a) => a,
-            Err(e) => return (format!("invalid arguments for run_command: {e}"), true),
+            Err(e) => return (format!("invalid arguments for run_cmd: {e}"), true),
         };
         let input = RunCommandInput {
             command: parsed.command,
@@ -255,7 +255,7 @@ fn to_json_text<T: serde::Serialize>(val: &T) -> (String, bool) {
 }
 
 fn build_instructions() -> &'static str {
-    "Host shell execution server outside the client sandbox. Use `run_command` to run CLI/shell commands directly on the host machine (fast commands return within wait_sec; slower commands return a task_id for `get_task_status`, `cancel_task`, and `list_tasks`)."
+    "Host shell execution server outside the client sandbox. Use `run_cmd` to run CLI/shell commands directly on the host machine (fast commands return within wait_sec; slower commands return a task_id for `get_task_status`, `cancel_task`, and `list_tasks`)."
 }
 
 fn read_only_annotations() -> Value {
@@ -271,7 +271,7 @@ fn tool_definitions() -> Value {
     let ann = read_only_annotations();
     json!([
         {
-            "name": "run_command",
+            "name": "run_cmd",
             "description": "Run an ordinary CLI/shell command directly on the host machine outside the client sandbox (e.g. git, gh, brew, npm/pip, curl, ssh, open, launchctl, build/test commands, or accessing unconnected directories and host credentials). Returns status, exit_code, and ANSI-cleaned output_tail directly if it completes within wait_sec (default 10s, max 15s); if still running, returns task_id so you can continue polling via get_task_status.",
             "annotations": ann,
             "inputSchema": {
@@ -315,7 +315,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "The task_id returned by run_command."
+                        "description": "The task_id returned by run_cmd."
                     },
                     "wait_sec": {
                         "type": "integer",
@@ -415,8 +415,8 @@ mod tests {
 
         for (tool, args) in [
             ("unknown_tool", json!({})),
-            ("run_command", json!({"command": 123})),
-            ("run_command", json!({"command": "  "})),
+            ("run_cmd", json!({"command": 123})),
+            ("run_cmd", json!({"command": "  "})),
             ("get_task_status", json!({})),
             ("get_task_status", json!({"task_id": "   "})),
             ("get_task_status", json!({"task_id": "missing"})),

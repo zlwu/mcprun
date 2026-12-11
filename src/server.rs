@@ -29,14 +29,14 @@ pub fn format_startup_diagnostics(
             "{}  {}",
             logger.bold_red("⚠ SECURITY WARNING"),
             logger.red(&format!(
-                "非回环监听地址 {check_addr} 将暴露在非本地网络接口上！MCP HTTP 端点无内置鉴权，请确认风险或改用 {DEFAULT_ADDR}"
+                "non-loopback listen address {check_addr} exposes the server to external network interfaces! MCP HTTP has no built-in authentication; confirm the risk or use {DEFAULT_ADDR}"
             ))
         ));
     }
     let endpoint = format_mcp_endpoint_url(bound_addr, &config.mcp_path);
     lines.push(format!(
         "{}  {}",
-        logger.bold_green("● MCP HTTP 就绪"),
+        logger.bold_green("● MCP HTTP ready"),
         logger.dim(&format!(
             "name={} · listen={bound_addr} · endpoint={endpoint} · PID={}",
             config.server_name,
@@ -45,7 +45,7 @@ pub fn format_startup_diagnostics(
     ));
     lines.push(format!(
         "{}  {}",
-        logger.cyan("ℹ 运行配置     "),
+        logger.cyan("ℹ config        "),
         logger.dim(&format!(
             "shell={} {} · dangerous_rules={}",
             config.shell.bin,
@@ -56,7 +56,7 @@ pub fn format_startup_diagnostics(
     if let Some(p) = path_env {
         lines.push(format!(
             "{}  {}",
-            logger.cyan("ℹ 环境变量 PATH"),
+            logger.cyan("ℹ env PATH      "),
             logger.dim(p)
         ));
     }
@@ -110,7 +110,7 @@ async fn run_maintenance_tick(
         logger.log(&format!(
             "{} {}",
             logger.yellow("!"),
-            logger.yellow(&format!("空闲超过 {limit:?}，自动退出"))
+            logger.yellow(&format!("idle for {limit:?}, shutting down automatically"))
         ));
         let _ = shutdown_tx.send(true);
     }
@@ -196,7 +196,7 @@ pub async fn run_server_with_listener(
             logger.log(&format!(
                 "{} {}",
                 logger.dim("○"),
-                logger.dim("正在优雅关闭 MCP HTTP 服务...")
+                logger.dim("gracefully shutting down MCP HTTP server...")
             ));
             let handle = tokio::spawn(async move {
                 tasks_for_shutdown

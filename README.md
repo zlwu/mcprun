@@ -42,7 +42,7 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 
 | Tool | Description |
 | --- | --- |
-| `run_command` | Execute a host shell command (`command`, optional `cwd`, `wait_sec` `0..=15`, `timeout_sec`, `tail_lines`). |
+| `run_cmd` | Execute a host shell command (`command`, optional `cwd`, `wait_sec` `0..=15`, `timeout_sec`, `tail_lines`). |
 | `get_task_status` | Poll task status, exit code, `output_tail`, and `truncated` flag (supports long-polling via `wait_sec` up to `15s`). |
 | `cancel_task` | Cancel a queued or running task (`SIGTERM` -> 5s -> `SIGKILL` to its process group). |
 | `list_tasks` | List recent or active tasks sorted newest first (filterable by `status` and `limit`). |

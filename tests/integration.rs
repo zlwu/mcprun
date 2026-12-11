@@ -173,7 +173,7 @@ async fn test_mcp_lifecycle_batch_and_errors() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["run_command", "get_task_status", "cancel_task", "list_tasks"]
+        vec!["run_cmd", "get_task_status", "cancel_task", "list_tasks"]
     );
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
@@ -253,7 +253,7 @@ async fn test_mcp_lifecycle_batch_and_errors() {
 }
 
 #[tokio::test]
-async fn test_run_command_sync_async_cancel_list_and_filter() {
+async fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (app, _tasks, _tx) = test_app("mcprun");
 
     // 1. Fast sync command: stdout + stderr + ANSI strip + cwd + clean schema
@@ -267,7 +267,7 @@ async fn test_run_command_sync_async_cancel_list_and_filter() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "run_command",
+                "name": "run_cmd",
                 "arguments": {
                     "command": "printf '\\033[32mok-out\\033[0m\\n'; printf 'ok-err\\n' >&2; pwd",
                     "cwd": tmp_dir.to_string_lossy(),
@@ -300,7 +300,7 @@ async fn test_run_command_sync_async_cancel_list_and_filter() {
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "run_command",
+                "name": "run_cmd",
                 "arguments": {
                     "command": "sleep 0.4; echo slow-done",
                     "wait_sec": 0
@@ -346,7 +346,7 @@ async fn test_run_command_sync_async_cancel_list_and_filter() {
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "run_command",
+                "name": "run_cmd",
                 "arguments": {
                     "command": "sleep 30",
                     "wait_sec": 0
@@ -426,7 +426,7 @@ async fn test_run_command_sync_async_cancel_list_and_filter() {
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "run_command",
+                "name": "run_cmd",
                 "arguments": { "command": "rm -rf /" }
             }
         }),
@@ -438,7 +438,7 @@ async fn test_run_command_sync_async_cancel_list_and_filter() {
 }
 
 #[tokio::test]
-async fn test_ring_buffer_truncation_via_run_command() {
+async fn test_ring_buffer_truncation_via_run_cmd() {
     let (app, _tasks, _tx) = test_app("mcprun");
     // Emit >300 KiB so the 256 KiB ring buffer truncates older lines.
     let (_, _, resp) = post_json(
@@ -449,7 +449,7 @@ async fn test_ring_buffer_truncation_via_run_command() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "run_command",
+                "name": "run_cmd",
                 "arguments": {
                     "command": "awk 'BEGIN { for (i=1; i<=6000; i++) printf \"line-%05d-padding-0123456789abcdefghijklmnopqrstuvwxyz\\n\", i }'",
                     "wait_sec": 10,
@@ -649,7 +649,7 @@ async fn test_server_graceful_shutdown_and_idle_timeout() {
 
     // Launch a long-running task via raw HTTP POST
     let mut stream = TcpStream::connect(listen_addr).await.unwrap();
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 30","wait_sec":0}}}"#;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#;
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
