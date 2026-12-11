@@ -1,5 +1,6 @@
 use crate::ansi::{Logger, format_duration_brief};
 use crate::config::{generate_id, wait_watch_true};
+use crate::json::{JsonValue, parse_json};
 use crate::mcp::{
     JsonRpcMessage, McpDispatcher, is_notification, rpc_error, validate_rpc_request,
 };
@@ -13,8 +14,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use bytes::Bytes;
-use serde::Serialize;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -89,9 +88,8 @@ pub struct AppState {
     pub verbose: bool,
 }
 
-#[derive(Serialize)]
-struct ErrorResponse<'a> {
-    error: &'a str,
+fn error_json(msg: &str) -> JsonValue {
+    JsonValue::object(vec![("error", JsonValue::Str(msg.to_string()))])
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -174,7 +172,7 @@ pub fn format_safe_request_headers(headers: &HeaderMap) -> String {
 }
 
 async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
-    json_response(StatusCode::OK, &state.tasks.health().await)
+    json_response(StatusCode::OK, &state.tasks.health().await.to_json())
 }
 
 async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -192,9 +190,7 @@ async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request) -> Respons
         _ => {
             let mut resp = json_response(
                 StatusCode::METHOD_NOT_ALLOWED,
-                &ErrorResponse {
-                    error: "method not allowed",
-                },
+                &error_json("method not allowed"),
             );
             resp.headers_mut()
                 .insert(ALLOW, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
@@ -206,33 +202,40 @@ async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request) -> Respons
 fn handle_mcp_delete(state: &AppState, headers: &HeaderMap) -> Response {
     let sid = header_str(headers, MCP_SESSION_HEADER);
     if sid.is_empty() || !state.sessions.delete(sid) {
-        return json_response(
-            StatusCode::NOT_FOUND,
-            &ErrorResponse {
-                error: "session not found",
-            },
-        );
+        return json_response(StatusCode::NOT_FOUND, &error_json("session not found"));
     }
     json_response(
         StatusCode::OK,
-        &serde_json::json!({ "status": "session_terminated" }),
+        &JsonValue::object(vec![(
+            "status",
+            JsonValue::Str("session_terminated".to_string()),
+        )]),
     )
 }
 
-pub fn parse_rpc_payload(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), Value> {
+pub fn parse_rpc_payload(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), JsonValue> {
     let trimmed = trim_ascii_bytes(raw);
     if trimmed.is_empty() {
         return Err(rpc_error(None, -32700, "empty request body"));
     }
+    let val = parse_json(trimmed)
+        .map_err(|e| rpc_error(None, -32700, format!("parse error: {e}")))?;
     if trimmed[0] == b'[' {
-        let msgs: Vec<JsonRpcMessage> = serde_json::from_slice(trimmed)
-            .map_err(|e| rpc_error(None, -32700, format!("parse error: {e}")))?;
-        if msgs.is_empty() {
+        let JsonValue::Array(items) = val else {
+            return Err(rpc_error(None, -32700, "expected JSON array"));
+        };
+        if items.is_empty() {
             return Err(rpc_error(None, -32600, "empty batch request"));
+        }
+        let mut msgs = Vec::with_capacity(items.len());
+        for item in items {
+            let msg = JsonRpcMessage::from_json(item)
+                .map_err(|e| rpc_error(None, -32700, format!("parse error: {e}")))?;
+            msgs.push(msg);
         }
         return Ok((msgs, true));
     }
-    let single: JsonRpcMessage = serde_json::from_slice(trimmed)
+    let single = JsonRpcMessage::from_json(val)
         .map_err(|e| rpc_error(None, -32700, format!("parse error: {e}")))?;
     Ok((vec![single], false))
 }
@@ -257,7 +260,7 @@ async fn dispatch_rpc_messages(
     state: &AppState,
     messages: Vec<JsonRpcMessage>,
     session_id: &str,
-) -> Vec<Value> {
+) -> Vec<JsonValue> {
     let mut responses = Vec::with_capacity(messages.len());
     let mut methods = Vec::with_capacity(messages.len());
 
@@ -281,8 +284,10 @@ async fn dispatch_rpc_messages(
             state.logger.log(&format!(
                 "{}  protocol={} · serverInfo={}",
                 state.logger.cyan("  ↳ init"),
-                res.get("protocolVersion").unwrap_or(&Value::Null),
-                res.get("serverInfo").unwrap_or(&Value::Null)
+                res.get("protocolVersion")
+                    .map_or_else(|| "null".to_string(), JsonValue::to_json_string),
+                res.get("serverInfo")
+                    .map_or_else(|| "null".to_string(), JsonValue::to_json_string)
             ));
         }
         responses.push(resp);
@@ -299,11 +304,11 @@ async fn dispatch_rpc_messages(
     responses
 }
 
-fn build_post_response(responses: Vec<Value>, is_batch: bool, session_id: &str) -> Response {
+fn build_post_response(responses: Vec<JsonValue>, is_batch: bool, session_id: &str) -> Response {
     let mut http_resp = if responses.is_empty() {
         StatusCode::ACCEPTED.into_response()
     } else if is_batch {
-        json_response(StatusCode::OK, &responses)
+        json_response(StatusCode::OK, &JsonValue::Array(responses))
     } else {
         json_response(StatusCode::OK, &responses[0])
     };
@@ -341,7 +346,7 @@ async fn handle_mcp_post(state: &Arc<AppState>, req: Request) -> Response {
 
     let resp_session_id = match resolve_post_session(&state.sessions, &headers, has_initialize) {
         Ok(sid) => sid,
-        Err(msg) => return json_response(StatusCode::NOT_FOUND, &ErrorResponse { error: msg }),
+        Err(msg) => return json_response(StatusCode::NOT_FOUND, &error_json(msg)),
     };
 
     let responses = dispatch_rpc_messages(state, messages, &resp_session_id).await;
@@ -360,9 +365,7 @@ fn handle_mcp_get_sse(state: &Arc<AppState>, headers: &HeaderMap) -> Response {
     if !accepts_event_stream(header_str(headers, "Accept")) {
         return json_response(
             StatusCode::NOT_ACCEPTABLE,
-            &ErrorResponse {
-                error: "client must accept text/event-stream",
-            },
+            &error_json("client must accept text/event-stream"),
         );
     }
 
@@ -370,9 +373,7 @@ fn handle_mcp_get_sse(state: &Arc<AppState>, headers: &HeaderMap) -> Response {
     if !req_session_id.is_empty() && !state.sessions.touch(&req_session_id) {
         return json_response(
             StatusCode::NOT_FOUND,
-            &ErrorResponse {
-                error: "unknown or terminated Mcp-Session-Id",
-            },
+            &error_json("unknown or terminated Mcp-Session-Id"),
         );
     }
 
@@ -443,23 +444,12 @@ fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-fn json_response<T: Serialize>(status: StatusCode, payload: &T) -> Response {
-    match serde_json::to_vec(payload) {
-        Ok(bytes) => {
-            let mut resp = Response::new(Body::from(bytes));
-            *resp.status_mut() = status;
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            resp
-        }
-        Err(e) => {
-            let mut resp = Response::new(Body::from(format!("{{\"error\":{:?}}}", e.to_string())));
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            resp
-        }
-    }
+fn json_response(status: StatusCode, payload: &JsonValue) -> Response {
+    let mut resp = Response::new(Body::from(payload.to_json_string()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
 }
 
 #[cfg(test)]

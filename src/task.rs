@@ -2,9 +2,9 @@ use crate::ansi::{
     DEFAULT_RING_CAPACITY, Logger, RingBuffer, format_duration_brief, short_preview,
 };
 use crate::config::{ShellCommand, TailLines, WaitSec, generate_id, wait_watch_true};
+use crate::json::JsonValue;
 use crate::safety::CommandFilter;
 use crate::time::Timestamp;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,7 @@ use tokio::task::JoinHandle;
 pub const DEFAULT_LIST_LIMIT: usize = 20;
 pub const MAX_LIST_LIMIT: usize = 100;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Queued,
     Running,
@@ -33,6 +32,16 @@ pub enum TaskStatus {
 impl TaskStatus {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -69,7 +78,7 @@ impl TaskStatusFilter {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct TaskRecord {
     pub seq: u64,
     pub task_id: String,
@@ -79,35 +88,105 @@ pub struct TaskRecord {
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
     pub created_at: Timestamp,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl TaskRecord {
+    pub fn push_json_fields(&self, pairs: &mut Vec<(String, JsonValue)>) {
+        pairs.push(("seq".to_string(), JsonValue::UInt(self.seq)));
+        pairs.push(("task_id".to_string(), JsonValue::Str(self.task_id.clone())));
+        pairs.push(("command".to_string(), JsonValue::Str(self.command.clone())));
+        pairs.push(("cwd".to_string(), JsonValue::Str(self.cwd.clone())));
+        pairs.push((
+            "status".to_string(),
+            JsonValue::Str(self.status.as_str().to_string()),
+        ));
+        pairs.push((
+            "pid".to_string(),
+            self.pid
+                .map_or(JsonValue::Null, |p| JsonValue::UInt(u64::from(p))),
+        ));
+        pairs.push((
+            "exit_code".to_string(),
+            self.exit_code
+                .map_or(JsonValue::Null, |c| JsonValue::Int(i64::from(c))),
+        ));
+        pairs.push((
+            "created_at".to_string(),
+            JsonValue::Str(self.created_at.format_rfc3339()),
+        ));
+        if let Some(s) = self.started_at {
+            pairs.push(("started_at".to_string(), JsonValue::Str(s.format_rfc3339())));
+        }
+        if let Some(f) = self.finished_at {
+            pairs.push(("finished_at".to_string(), JsonValue::Str(f.format_rfc3339())));
+        }
+        if let Some(ref e) = self.error {
+            pairs.push(("error".to_string(), JsonValue::Str(e.clone())));
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut pairs = Vec::with_capacity(11);
+        self.push_json_fields(&mut pairs);
+        JsonValue::Object(pairs)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TaskStatusResponse {
-    #[serde(flatten)]
     pub record: TaskRecord,
     pub output_tail: String,
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl TaskStatusResponse {
+    pub fn to_json(&self) -> JsonValue {
+        let mut pairs = Vec::with_capacity(13);
+        self.record.push_json_fields(&mut pairs);
+        pairs.push((
+            "output_tail".to_string(),
+            JsonValue::Str(self.output_tail.clone()),
+        ));
+        pairs.push(("truncated".to_string(), JsonValue::Bool(self.truncated)));
+        JsonValue::Object(pairs)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CancelResponse {
     pub task_id: String,
     pub status: TaskStatus,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl CancelResponse {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![
+            ("task_id", JsonValue::Str(self.task_id.clone())),
+            ("status", JsonValue::Str(self.status.as_str().to_string())),
+            ("message", JsonValue::Str(self.message.clone())),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TaskListResponse {
     pub tasks: Vec<TaskRecord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+impl TaskListResponse {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![(
+            "tasks",
+            JsonValue::Array(self.tasks.iter().map(TaskRecord::to_json).collect()),
+        )])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct HealthResponse {
     pub status: &'static str,
     pub pid: u32,
@@ -115,6 +194,22 @@ pub struct HealthResponse {
     pub uptime_sec: i64,
     pub active_tasks: usize,
     pub total_tasks: usize,
+}
+
+impl HealthResponse {
+    pub fn to_json(&self) -> JsonValue {
+        JsonValue::object(vec![
+            ("status", JsonValue::Str(self.status.to_string())),
+            ("pid", JsonValue::UInt(u64::from(self.pid))),
+            (
+                "started_at",
+                JsonValue::Str(self.started_at.format_rfc3339()),
+            ),
+            ("uptime_sec", JsonValue::Int(self.uptime_sec)),
+            ("active_tasks", JsonValue::UInt(self.active_tasks as u64)),
+            ("total_tasks", JsonValue::UInt(self.total_tasks as u64)),
+        ])
+    }
 }
 
 #[derive(Debug, Clone)]

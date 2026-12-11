@@ -72,12 +72,6 @@ impl Timestamp {
     }
 }
 
-impl serde::Serialize for Timestamp {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.format_rfc3339())
-    }
-}
-
 /// Converts days since 1970-01-01 to proleptic Gregorian `(year, month, day)`.
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;

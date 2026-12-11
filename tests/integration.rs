@@ -5,11 +5,11 @@ use http_body_util::BodyExt;
 use mcprun::ansi::Logger;
 use mcprun::config::{ServerConfig, ShellCommand};
 use mcprun::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, build_router};
+use mcprun::json::{JsonValue, parse_json};
 use mcprun::mcp::McpDispatcher;
 use mcprun::safety::CommandFilter;
 use mcprun::server::{bind_and_run, run_server_with_listener};
 use mcprun::task::{TaskConfig, TaskManager};
-use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -82,25 +82,26 @@ async fn post_mcp(
     (status, sid_out, bytes)
 }
 
-async fn post_json(
+async fn post_json_str(
     app: &Router,
     session_id: Option<&str>,
-    payload: &Value,
-) -> (StatusCode, Option<String>, Value) {
-    let (status, sid_out, bytes) = post_mcp(app, session_id, &payload.to_string()).await;
+    body: &str,
+) -> (StatusCode, Option<String>, JsonValue) {
+    let (status, sid_out, bytes) = post_mcp(app, session_id, body).await;
     let val = if bytes.is_empty() {
-        Value::Null
+        JsonValue::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap()
+        parse_json(&bytes).unwrap()
     };
     (status, sid_out, val)
 }
 
-fn parse_tool_json(resp: &Value) -> (Value, bool) {
+fn parse_tool_json(resp: &JsonValue) -> (JsonValue, bool) {
     let result = &resp["result"];
     let is_err = result["isError"].as_bool().unwrap_or(false);
     let text = result["content"][0]["text"].as_str().unwrap_or("");
-    let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()));
+    let parsed =
+        parse_json(text.as_bytes()).unwrap_or_else(|_| JsonValue::Str(text.to_string()));
     (parsed, is_err)
 }
 
@@ -120,18 +121,10 @@ async fn test_mcp_lifecycle_batch_and_errors() {
     assert!(bytes.is_empty());
 
     // 1. initialize
-    let (status, sid, body) = post_json(
+    let (status, sid, body) = post_json_str(
         &app,
         None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "clientInfo": { "name": "test-client", "version": "1.0" }
-            }
-        }),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test-client","version":"1.0"}}}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -152,20 +145,20 @@ async fn test_mcp_lifecycle_batch_and_errors() {
     assert!(bytes.is_empty());
 
     // 3. ping
-    let (status, _, body) = post_json(
+    let (status, _, body) = post_json_str(
         &app,
         Some(&sid),
-        &json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"], json!({}));
+    assert_eq!(body["result"], JsonValue::Object(vec![]));
 
     // 4. tools/list -> exact 4 tools, readOnlyHint=true, no lock_mode
-    let (status, _, body) = post_json(
+    let (status, _, body) = post_json_str(
         &app,
         Some(&sid),
-        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -176,22 +169,17 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         vec!["run_cmd", "get_task_status", "cancel_task", "list_tasks"]
     );
     for t in tools {
-        assert_eq!(t["annotations"]["readOnlyHint"], json!(true));
-        assert_eq!(t["annotations"]["destructiveHint"], json!(false));
+        assert_eq!(t["annotations"]["readOnlyHint"], true);
+        assert_eq!(t["annotations"]["destructiveHint"], false);
     }
-    let run_props = tools[0]["inputSchema"]["properties"].as_object().unwrap();
-    assert!(!run_props.contains_key("lock_mode"));
+    let run_props = &tools[0]["inputSchema"]["properties"];
+    assert!(run_props.get("lock_mode").is_none());
 
     // 5. Batch request (1 notification + 2 calls + 1 invalid object)
-    let (status, _, batch_body) = post_json(
+    let (status, _, batch_body) = post_json_str(
         &app,
         Some(&sid),
-        &json!([
-            { "jsonrpc": "2.0", "method": "notifications/ping" },
-            { "jsonrpc": "2.0", "id": 10, "method": "ping" },
-            { "jsonrpc": "2.0", "id": 11, "method": "unknown/method" },
-            {}
-        ]),
+        r#"[{"jsonrpc":"2.0","method":"notifications/ping"},{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","id":11,"method":"unknown/method"},{}]"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -205,21 +193,21 @@ async fn test_mcp_lifecycle_batch_and_errors() {
     // 6. Error codes: -32700, -32600, -32602
     let (status, _, bytes) = post_mcp(&app, Some(&sid), "{bad json").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let v = parse_json(&bytes).unwrap();
     assert_eq!(v["error"]["code"], -32700);
 
-    let (status, _, v) = post_json(&app, Some(&sid), &json!([])).await;
+    let (status, _, v) = post_json_str(&app, Some(&sid), "[]").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(v["error"]["code"], -32600);
 
-    let (status, _, v) = post_json(&app, Some(&sid), &json!({})).await;
+    let (status, _, v) = post_json_str(&app, Some(&sid), "{}").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["error"]["code"], -32600);
 
-    let (status, _, v) = post_json(
+    let (status, _, v) = post_json_str(
         &app,
         Some(&sid),
-        &json!({ "jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": 123 }),
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":123}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -243,10 +231,10 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         .unwrap();
     assert_eq!(app.clone().oneshot(del_again).await.unwrap().status(), StatusCode::NOT_FOUND);
 
-    let (status, _, _) = post_json(
+    let (status, _, _) = post_json_str(
         &app,
         Some(&sid),
-        &json!({ "jsonrpc": "2.0", "id": 13, "method": "ping" }),
+        r#"{"jsonrpc":"2.0","id":13,"method":"ping"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -259,26 +247,35 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
     // 1. Fast sync command: stdout + stderr + ANSI strip + cwd + clean schema
     let tmp_dir = std::env::temp_dir().join(format!("mcprun-test-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let (_, _, resp) = post_json(
-        &app,
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "run_cmd",
-                "arguments": {
-                    "command": "printf '\\033[32mok-out\\033[0m\\n'; printf 'ok-err\\n' >&2; pwd",
-                    "cwd": tmp_dir.to_string_lossy(),
-                    "wait_sec": 5
-                }
-            }
-        }),
-    )
-    .await;
+    let req_body = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(1)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("run_cmd".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![
+                        (
+                            "command",
+                            JsonValue::Str(
+                                "printf '\\033[32mok-out\\033[0m\\n'; printf 'ok-err\\n' >&2; pwd"
+                                    .into(),
+                            ),
+                        ),
+                        ("cwd", JsonValue::Str(tmp_dir.to_string_lossy().into_owned())),
+                        ("wait_sec", JsonValue::Int(5)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (_, _, resp) = post_json_str(&app, None, &req_body).await;
     let (out, is_err) = parse_tool_json(&resp);
-    assert!(!is_err, "unexpected error: {out}");
+    assert!(!is_err, "unexpected error: {out:?}");
     assert_eq!(out["status"], "done");
     assert_eq!(out["exit_code"], 0);
     assert_eq!(out["truncated"], false);
@@ -292,21 +289,10 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // 2. Slow command: wait_sec=0 returns immediately, then get_task_status(wait_sec=5) wakes up early
-    let (_, _, resp) = post_json(
+    let (_, _, resp) = post_json_str(
         &app,
         None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "run_cmd",
-                "arguments": {
-                    "command": "sleep 0.4; echo slow-done",
-                    "wait_sec": 0
-                }
-            }
-        }),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 0.4; echo slow-done","wait_sec":0}}}"#,
     )
     .await;
     let (async_out, is_err) = parse_tool_json(&resp);
@@ -317,20 +303,26 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         "queued" | "running"
     ));
 
-    let (_, _, poll_resp) = post_json(
-        &app,
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "get_task_status",
-                "arguments": { "task_id": task_id, "wait_sec": 5 }
-            }
-        }),
-    )
-    .await;
+    let poll_body = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(3)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("get_task_status".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![
+                        ("task_id", JsonValue::Str(task_id)),
+                        ("wait_sec", JsonValue::Int(5)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (_, _, poll_resp) = post_json_str(&app, None, &poll_body).await;
     let (polled, is_err) = parse_tool_json(&poll_resp);
     assert!(!is_err);
     assert_eq!(polled["status"], "done");
@@ -338,77 +330,48 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
     assert!(polled["output_tail"].as_str().unwrap().contains("slow-done"));
 
     // 3. Cancel long-running process group
-    let (_, _, resp) = post_json(
+    let (_, _, resp) = post_json_str(
         &app,
         None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "run_cmd",
-                "arguments": {
-                    "command": "sleep 30",
-                    "wait_sec": 0
-                }
-            }
-        }),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#,
     )
     .await;
     let (long_out, _) = parse_tool_json(&resp);
     let cancel_id = long_out["task_id"].as_str().unwrap().to_string();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let (_, _, cancel_resp) = post_json(
-        &app,
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "cancel_task",
-                "arguments": { "task_id": cancel_id }
-            }
-        }),
-    )
-    .await;
+    let cancel_body = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(5)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("cancel_task".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![("task_id", JsonValue::Str(cancel_id.clone()))]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (_, _, cancel_resp) = post_json_str(&app, None, &cancel_body).await;
     let (cancel_out, is_err) = parse_tool_json(&cancel_resp);
     assert!(!is_err);
     assert_eq!(cancel_out["status"], "cancelled");
 
     // Cancelling already-terminal task reports terminal state
-    let (_, _, cancel_again) = post_json(
-        &app,
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 51,
-            "method": "tools/call",
-            "params": {
-                "name": "cancel_task",
-                "arguments": { "task_id": cancel_id }
-            }
-        }),
-    )
-    .await;
+    let (_, _, cancel_again) = post_json_str(&app, None, &cancel_body).await;
     let (again_out, is_err) = parse_tool_json(&cancel_again);
     assert!(!is_err);
     assert_eq!(again_out["message"], "task already in terminal state");
 
     // 4. list_tasks filter and limit
-    let (_, _, list_resp) = post_json(
+    let (_, _, list_resp) = post_json_str(
         &app,
         None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "list_tasks",
-                "arguments": { "status": "done", "limit": 1 }
-            }
-        }),
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tasks","arguments":{"status":"done","limit":1}}}"#,
     )
     .await;
     let (list_out, is_err) = parse_tool_json(&list_resp);
@@ -418,18 +381,10 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
     assert_eq!(listed[0]["status"], "done");
 
     // 5. Dangerous command rejected
-    let (_, _, danger_resp) = post_json(
+    let (_, _, danger_resp) = post_json_str(
         &app,
         None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "run_cmd",
-                "arguments": { "command": "rm -rf /" }
-            }
-        }),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"rm -rf /"}}}"#,
     )
     .await;
     let (danger_out, is_err) = parse_tool_json(&danger_resp);
@@ -441,26 +396,35 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
 async fn test_ring_buffer_truncation_via_run_cmd() {
     let (app, _tasks, _tx) = test_app("mcprun");
     // Emit >300 KiB so the 256 KiB ring buffer truncates older lines.
-    let (_, _, resp) = post_json(
-        &app,
-        None,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "run_cmd",
-                "arguments": {
-                    "command": "awk 'BEGIN { for (i=1; i<=6000; i++) printf \"line-%05d-padding-0123456789abcdefghijklmnopqrstuvwxyz\\n\", i }'",
-                    "wait_sec": 10,
-                    "tail_lines": 5
-                }
-            }
-        }),
-    )
-    .await;
+    let body = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(1)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("run_cmd".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![
+                        (
+                            "command",
+                            JsonValue::Str(
+                                "awk 'BEGIN { for (i=1; i<=6000; i++) printf \"line-%05d-padding-0123456789abcdefghijklmnopqrstuvwxyz\\n\", i }'"
+                                    .into(),
+                            ),
+                        ),
+                        ("wait_sec", JsonValue::Int(10)),
+                        ("tail_lines", JsonValue::Int(5)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (_, _, resp) = post_json_str(&app, None, &body).await;
     let (out, is_err) = parse_tool_json(&resp);
-    assert!(!is_err, "err={out}");
+    assert!(!is_err, "err={out:?}");
     assert_eq!(out["status"], "done");
     assert_eq!(out["truncated"], true);
     let tail = out["output_tail"].as_str().unwrap();
@@ -508,7 +472,7 @@ async fn test_http_options_405_health_and_sse_over_tcp() {
     let health_resp = app.clone().oneshot(health_req).await.unwrap();
     assert_eq!(health_resp.status(), StatusCode::OK);
     let hbytes = health_resp.into_body().collect().await.unwrap().to_bytes();
-    let hval: Value = serde_json::from_slice(&hbytes).unwrap();
+    let hval = parse_json(&hbytes).unwrap();
     assert_eq!(hval["status"], "ok");
 
     // GET /mcp with Accept: application/json -> 406

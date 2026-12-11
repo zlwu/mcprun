@@ -1,6 +1,7 @@
 pub mod ansi;
 pub mod config;
 pub mod http;
+pub mod json;
 pub mod mcp;
 pub mod safety;
 pub mod server;
