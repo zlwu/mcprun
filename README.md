@@ -1,0 +1,70 @@
+# mcprun
+
+Lightweight, single-binary Rust MCP Streamable HTTP server for executing host shell commands outside a client sandbox (macOS / Unix).
+
+Zero-config HTTP-only MCP server with pure in-memory output buffering and size-optimized release builds (~1.4 MB).
+
+## Features
+
+- **Native MCP Streamable HTTP**: Single endpoint (default `/mcp`) supporting JSON-RPC 2.0 `POST` (single & batch), `GET` SSE keepalive stream, `DELETE` session termination, `OPTIONS`, and `GET /health`.
+- **Fast Sync + Async Fallback**: Fast commands return `status`, `exit_code`, and ANSI-cleaned `output_tail` within `wait_sec` (default `10s`, max `15s`); longer-running commands return a `task_id` for polling via `get_task_status`.
+- **Pure In-Memory Ring Buffer**: Keeps up to 256 KiB of combined `stdout`/`stderr` per task in memory with ANSI/CR stripping and truncation tracking (no log files written to disk).
+- **Process-Group Supervision**: Spawns commands in their own process group (`setpgid`) and terminates with `SIGTERM` followed by `SIGKILL` after 5s on cancellation, timeout, or graceful shutdown.
+- **Dangerous Command Filter**: Built-in regex filter blocking common destructive patterns (e.g. `rm -rf /`, `git push --force`, `git reset --hard`, `mkfs`, `dd of=/dev/`, `chmod -R 777 /`, fork bomb, `shutdown`/`reboot`), toggleable or extensible via CLI flags.
+- **Size-Optimized Binary**: Built with `opt-level = "z"`, LTO, `codegen-units = 1`, `panic = "abort"`, and stripped symbols.
+
+## Quick Start
+
+Build and run:
+
+```bash
+cargo build --release
+./target/release/mcprun
+```
+
+By default, `mcprun` listens on `http://127.0.0.1:8765/mcp`.
+
+### MCP Client Configuration
+
+```json
+{
+  "mcpServers": {
+    "mcprun": {
+      "httpUrl": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+## Exposed MCP Tools
+
+All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` in `tools/list` annotations to avoid repetitive client approval prompts.
+
+| Tool | Description |
+| --- | --- |
+| `run_command` | Execute a host shell command (`command`, optional `cwd`, `wait_sec` `0..=15`, `timeout_sec`, `tail_lines`). |
+| `get_task_status` | Poll task status, exit code, `output_tail`, and `truncated` flag (supports long-polling via `wait_sec` up to `15s`). |
+| `cancel_task` | Cancel a queued or running task (`SIGTERM` -> 5s -> `SIGKILL` to its process group). |
+| `list_tasks` | List recent or active tasks sorted newest first (filterable by `status` and `limit`). |
+
+## CLI Options & Environment Variables
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--addr <ADDR>` | `MCPRUN_ADDR` | `127.0.0.1:8765` | HTTP listen address. |
+| `--path <PATH>` | `MCPRUN_PATH` | `/mcp` | MCP HTTP endpoint path. |
+| `--name <NAME>` | `MCPRUN_NAME` | `mcprun` | Server `name` and `title` in `initialize`. |
+| `--shell <SHELL>` | `MCPRUN_SHELL` | `/bin/zsh -lc` (fallback `/bin/sh -c`) | Shell binary override. |
+| `--timeout <SEC>` | `MCPRUN_TIMEOUT` | `300` | Default per-command timeout in seconds. |
+| `--max-concurrent <N>` | `MCPRUN_MAX_CONCURRENT` | `8` | Global concurrent command limit. |
+| `--max-tasks <N>` | `MCPRUN_MAX_TASKS` | `200` | Max terminal tasks retained in memory. |
+| `--task-ttl <SEC>` | `MCPRUN_TASK_TTL` | `86400` | Retention duration for terminal tasks. |
+| `--idle-timeout <DUR>` | `MCPRUN_IDLE_TIMEOUT` | `0` (disabled) | Idle auto-shutdown duration (e.g. `30m`, `1h30m`). |
+| `--allow-dangerous` | `MCPRUN_ALLOW_DANGEROUS` | `false` | Disable the built-in dangerous command filter. |
+| `--block-pattern <RE>` | — | — | Add an extra dangerous command regex (repeatable). |
+| `--verbose` | `MCPRUN_VERBOSE` | `false` | Print detailed HTTP, RPC, and command logs. |
+
+## Security Notes
+
+- `mcprun` has **no built-in HTTP authentication** and binds to `127.0.0.1:8765` by default. Binding to a non-loopback address emits a `SECURITY WARNING` at startup.
+- Commands execute with the privileges of the user running `mcprun`. Keep the built-in dangerous pattern filter enabled unless you explicitly need `--allow-dangerous`.
