@@ -20,7 +20,14 @@ extern "C" fn handle_posix_signal(_sig: libc::c_int) {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::parse_env_and_args() {
+    dispatch_cli(Cli::parse_env_and_args(), run)
+}
+
+fn dispatch_cli(
+    parsed: Result<CliAction, String>,
+    runner: fn(Cli) -> Result<(), String>,
+) -> ExitCode {
+    let cli = match parsed {
         Ok(CliAction::Run(cli)) => cli,
         Ok(CliAction::PrintAndExit(text)) => {
             print!("{text}");
@@ -31,7 +38,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(err) = run(cli) {
+    if let Err(err) = runner(cli) {
         eprintln!("mcprun error: {err}");
         return ExitCode::FAILURE;
     }
@@ -41,16 +48,17 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let config = ServerConfig::from_cli(cli)?;
     let shutdown = ShutdownSignal::new().map_err(|e| format!("shutdown signal init failed: {e}"))?;
-    install_signal_handler(shutdown.clone())?;
+    install_signal_handler(shutdown.clone(), &[libc::SIGINT, libc::SIGTERM])?;
     bind_and_run(config, shutdown, Duration::from_secs(30), Logger::stderr())
 }
 
-fn install_signal_handler(shutdown: ShutdownSignal) -> Result<(), String> {
+fn install_signal_handler(shutdown: ShutdownSignal, signals: &[libc::c_int]) -> Result<(), String> {
     let (read_fd, write_fd) =
         create_nonblocking_pipe().map_err(|e| format!("signal pipe failed: {e}"))?;
     SIGNAL_WAKE_FD.store(write_fd, Ordering::Release);
-    set_sigaction(libc::SIGINT)?;
-    set_sigaction(libc::SIGTERM)?;
+    for &sig in signals {
+        set_sigaction(sig)?;
+    }
 
     std::thread::spawn(move || {
         wait_pipe_readable(read_fd);
@@ -89,5 +97,41 @@ fn wait_pipe_readable(read_fd: RawFd) {
         if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dispatch_cli_and_signal_pipe() {
+        assert_eq!(
+            dispatch_cli(Ok(CliAction::PrintAndExit(String::new())), |_| Ok(())),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            dispatch_cli(Err("bad flag".to_string()), |_| Ok(())),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            dispatch_cli(Ok(CliAction::Run(Cli::default())), |_| Err("boom".to_string())),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            dispatch_cli(Ok(CliAction::Run(Cli::default())), |_| Ok(())),
+            ExitCode::SUCCESS
+        );
+
+        let bad_cli = Cli {
+            addr: "bad-addr".to_string(),
+            ..Cli::default()
+        };
+        assert!(run(bad_cli).is_err());
+
+        let sig = ShutdownSignal::new().unwrap();
+        install_signal_handler(sig.clone(), &[libc::SIGUSR1]).unwrap();
+        handle_posix_signal(libc::SIGUSR1);
+        assert!(sig.wait_timeout(Duration::from_secs(2)));
     }
 }

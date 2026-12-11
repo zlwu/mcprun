@@ -88,6 +88,15 @@ impl JsonValue {
 
     pub fn write_json(&self, out: &mut String) {
         match self {
+            Self::Array(items) => write_array(items, out),
+            Self::Object(pairs) => write_object(pairs, out),
+            Self::Str(s) => write_escaped_str(out, s),
+            _ => self.write_scalar(out),
+        }
+    }
+
+    fn write_scalar(&self, out: &mut String) {
+        match self {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
@@ -98,9 +107,7 @@ impl JsonValue {
                 let _ = write!(out, "{n}");
             }
             Self::RawNumber(raw) | Self::Raw(raw) => out.push_str(raw),
-            Self::Str(s) => write_escaped_str(out, s),
-            Self::Array(items) => write_array(items, out),
-            Self::Object(pairs) => write_object(pairs, out),
+            _ => {}
         }
     }
 }
@@ -165,21 +172,28 @@ fn write_object(pairs: &[(String, JsonValue)], out: &mut String) {
     out.push('}');
 }
 
+fn escaped_literal(ch: char) -> Option<&'static str> {
+    match ch {
+        '"' => Some("\\\""),
+        '\\' => Some("\\\\"),
+        '\x08' => Some("\\b"),
+        '\x0c' => Some("\\f"),
+        '\n' => Some("\\n"),
+        '\r' => Some("\\r"),
+        '\t' => Some("\\t"),
+        _ => None,
+    }
+}
+
 pub fn write_escaped_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+        if let Some(lit) = escaped_literal(ch) {
+            out.push_str(lit);
+        } else if (ch as u32) < 0x20 {
+            let _ = write!(out, "\\u{:04x}", ch as u32);
+        } else {
+            out.push(ch);
         }
     }
     out.push('"');
@@ -212,46 +226,38 @@ pub fn obj_req_str(obj: &JsonValue, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("field {key} must be a string"))
 }
 
-pub fn obj_opt_str(obj: &JsonValue, key: &str) -> Result<Option<String>, String> {
+fn obj_opt_val<'a>(obj: &'a JsonValue, key: &str) -> Result<Option<&'a JsonValue>, String> {
     let pairs = obj
         .as_object()
         .ok_or_else(|| "expected JSON object".to_string())?;
     let Some((_, val)) = pairs.iter().rev().find(|(k, _)| k == key) else {
         return Ok(None);
     };
-    if val.is_null() {
+    Ok((!val.is_null()).then_some(val))
+}
+
+pub fn obj_opt_str(obj: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    let Some(val) = obj_opt_val(obj, key)? else {
         return Ok(None);
-    }
+    };
     val.as_str()
         .map(|s| Some(s.to_string()))
         .ok_or_else(|| format!("field {key} must be a string"))
 }
 
 pub fn obj_opt_i64(obj: &JsonValue, key: &str) -> Result<Option<i64>, String> {
-    let pairs = obj
-        .as_object()
-        .ok_or_else(|| "expected JSON object".to_string())?;
-    let Some((_, val)) = pairs.iter().rev().find(|(k, _)| k == key) else {
+    let Some(val) = obj_opt_val(obj, key)? else {
         return Ok(None);
     };
-    if val.is_null() {
-        return Ok(None);
-    }
     val.as_i64()
         .map(Some)
         .ok_or_else(|| format!("field {key} must be an integer"))
 }
 
 pub fn obj_opt_u64(obj: &JsonValue, key: &str) -> Result<Option<u64>, String> {
-    let pairs = obj
-        .as_object()
-        .ok_or_else(|| "expected JSON object".to_string())?;
-    let Some((_, val)) = pairs.iter().rev().find(|(k, _)| k == key) else {
+    let Some(val) = obj_opt_val(obj, key)? else {
         return Ok(None);
     };
-    if val.is_null() {
-        return Ok(None);
-    }
     val.as_u64()
         .map(Some)
         .ok_or_else(|| format!("field {key} must be a non-negative integer"))
@@ -296,13 +302,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > MAX_DEPTH {
-            return Err("JSON nesting depth exceeded".to_string());
-        }
-        let b = self
-            .peek()
-            .ok_or_else(|| format!("unexpected EOF at offset {}", self.pos))?;
+    fn parse_literal(&mut self, b: u8) -> Result<JsonValue, String> {
         match b {
             b'n' => {
                 self.expect_literal(b"null")?;
@@ -316,11 +316,23 @@ impl<'a> Parser<'a> {
                 self.expect_literal(b"false")?;
                 Ok(JsonValue::Bool(false))
             }
+            other => Err(format!("unexpected byte 0x{other:02x} at offset {}", self.pos)),
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
+        if depth > MAX_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        let b = self
+            .peek()
+            .ok_or_else(|| format!("unexpected EOF at offset {}", self.pos))?;
+        match b {
             b'"' => self.parse_string().map(JsonValue::Str),
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
-            other => Err(format!("unexpected byte 0x{other:02x} at offset {}", self.pos)),
+            other => self.parse_literal(other),
         }
     }
 
@@ -349,6 +361,21 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_object_entry(&mut self, depth: usize) -> Result<(String, JsonValue), String> {
+        self.skip_ws();
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected object key string at offset {}", self.pos));
+        }
+        let key = self.parse_string()?;
+        self.skip_ws();
+        if self.next()? != b':' {
+            return Err(format!("expected ':' at offset {}", self.pos - 1));
+        }
+        self.skip_ws();
+        let val = self.parse_value(depth)?;
+        Ok((key, val))
+    }
+
     fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1;
         self.skip_ws();
@@ -358,22 +385,8 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Object(pairs));
         }
         loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(format!("expected object key string at offset {}", self.pos));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.next()? != b':' {
-                return Err(format!("expected ':' at offset {}", self.pos - 1));
-            }
-            self.skip_ws();
-            let val = self.parse_value(depth)?;
-            if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &key) {
-                *slot = val;
-            } else {
-                pairs.push((key, val));
-            }
+            let (key, val) = self.parse_object_entry(depth)?;
+            insert_object_pair(&mut pairs, key, val);
             self.skip_ws();
             match self.next()? {
                 b',' => continue,
@@ -410,17 +423,14 @@ impl<'a> Parser<'a> {
 
     fn parse_escape(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
         let esc = self.next()?;
-        match esc {
-            b'"' | b'\\' | b'/' => out.push(esc),
-            b'b' => out.push(0x08),
-            b'f' => out.push(0x0c),
-            b'n' => out.push(b'\n'),
-            b'r' => out.push(b'\r'),
-            b't' => out.push(b'\t'),
-            b'u' => self.parse_unicode_escape(out)?,
-            other => return Err(format!("invalid string escape \\x{other:02x}")),
+        if let Some(b) = simple_escape_byte(esc) {
+            out.push(b);
+            return Ok(());
         }
-        Ok(())
+        if esc == b'u' {
+            return self.parse_unicode_escape(out);
+        }
+        Err(format!("invalid string escape \\x{esc:02x}"))
     }
 
     fn parse_unicode_escape(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
@@ -529,6 +539,26 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         Ok(())
+    }
+}
+
+fn insert_object_pair(pairs: &mut Vec<(String, JsonValue)>, key: String, val: JsonValue) {
+    if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &key) {
+        *slot = val;
+    } else {
+        pairs.push((key, val));
+    }
+}
+
+fn simple_escape_byte(esc: u8) -> Option<u8> {
+    match esc {
+        b'"' | b'\\' | b'/' => Some(esc),
+        b'b' => Some(0x08),
+        b'f' => Some(0x0c),
+        b'n' => Some(b'\n'),
+        b'r' => Some(b'\r'),
+        b't' => Some(b'\t'),
+        _ => None,
     }
 }
 

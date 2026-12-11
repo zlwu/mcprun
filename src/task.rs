@@ -305,16 +305,18 @@ impl TaskEntry {
         self.notify.0.lock().unwrap().cancelled
     }
 
-    fn mark_cancelled(&self) {
+    fn update_notify(&self, update: impl FnOnce(&mut TaskNotify)) {
         let (lock, cvar) = &*self.notify;
-        lock.lock().unwrap().cancelled = true;
+        update(&mut lock.lock().unwrap());
         cvar.notify_all();
     }
 
+    fn mark_cancelled(&self) {
+        self.update_notify(|n| n.cancelled = true);
+    }
+
     fn mark_done(&self) {
-        let (lock, cvar) = &*self.notify;
-        lock.lock().unwrap().done = true;
-        cvar.notify_all();
+        self.update_notify(|n| n.done = true);
     }
 
     fn wait_done(&self, timeout: Duration) -> bool {

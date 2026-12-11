@@ -241,26 +241,30 @@ pub fn format_safe_request_headers(headers: &[(String, String)]) -> String {
     }
 }
 
+fn handle_mcp_get(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    match validate_sse_request(state, req) {
+        Ok(sid) => {
+            let mut resp = HttpResponse::empty(200, "OK")
+                .with_header("Content-Type", "text/event-stream")
+                .with_header("Cache-Control", "no-cache")
+                .with_header("Connection", "keep-alive");
+            if !sid.is_empty() {
+                resp = resp.with_header(MCP_SESSION_HEADER, sid);
+            }
+            resp.body = b": connected\n\n".to_vec();
+            resp
+        }
+        Err(resp) => resp,
+    }
+}
+
 fn handle_mcp(state: &AppState, req: HttpRequest) -> HttpResponse {
     state.tasks.touch_activity();
 
     match req.method.as_str() {
         "OPTIONS" => HttpResponse::empty(204, "No Content").with_header("Allow", ALLOW_METHODS),
         "POST" => handle_mcp_post(state, req),
-        "GET" => match validate_sse_request(state, &req) {
-            Ok(sid) => {
-                let mut resp = HttpResponse::empty(200, "OK")
-                    .with_header("Content-Type", "text/event-stream")
-                    .with_header("Cache-Control", "no-cache")
-                    .with_header("Connection", "keep-alive");
-                if !sid.is_empty() {
-                    resp = resp.with_header(MCP_SESSION_HEADER, sid);
-                }
-                resp.body = b": connected\n\n".to_vec();
-                resp
-            }
-            Err(resp) => resp,
-        },
+        "GET" => handle_mcp_get(state, &req),
         "DELETE" => handle_mcp_delete(state, &req.headers),
         _ => HttpResponse::json(405, "Method Not Allowed", &error_json("method not allowed"))
             .with_header("Allow", ALLOW_METHODS),
@@ -490,6 +494,45 @@ fn read_http_head(reader: &mut impl BufRead, max_head: usize) -> Result<Option<V
     }
 }
 
+#[derive(Default)]
+struct HeaderMeta {
+    content_length: Option<usize>,
+    chunked: bool,
+    expect_100: bool,
+    conn_hdr: Option<String>,
+}
+
+fn apply_parsed_header(name: &str, val: &str, meta: &mut HeaderMeta) -> Result<(), HttpReadError> {
+    if name.eq_ignore_ascii_case("Content-Length") {
+        let len = val
+            .parse::<usize>()
+            .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".to_string()))?;
+        if len > MAX_POST_BODY_BYTES {
+            return Err(HttpReadError::BodyTooLarge);
+        }
+        meta.content_length = Some(len);
+    } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+        if val.to_ascii_lowercase().contains("chunked") {
+            meta.chunked = true;
+        }
+    } else if name.eq_ignore_ascii_case("Expect") {
+        if val.eq_ignore_ascii_case("100-continue") {
+            meta.expect_100 = true;
+        }
+    } else if name.eq_ignore_ascii_case("Connection") {
+        meta.conn_hdr = Some(val.to_ascii_lowercase());
+    }
+    Ok(())
+}
+
+fn resolve_keep_alive(version: u8, conn_hdr: Option<&str>) -> bool {
+    match conn_hdr {
+        Some(v) if v.contains("close") => false,
+        Some(v) if v.contains("keep-alive") => true,
+        _ => version >= 1,
+    }
+}
+
 fn parse_http_head(raw: &[u8]) -> Result<ParsedHead, HttpReadError> {
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Request::new(&mut headers_buf);
@@ -508,43 +551,15 @@ fn parse_http_head(raw: &[u8]) -> Result<ParsedHead, HttpReadError> {
     let version = parsed.version.unwrap_or(1);
 
     let mut headers = Vec::with_capacity(parsed.headers.len());
-    let mut content_length = None;
-    let mut chunked = false;
-    let mut expect_100 = false;
-    let mut conn_hdr = None;
-
+    let mut meta = HeaderMeta::default();
     for h in parsed.headers.iter() {
         let val = std::str::from_utf8(h.value)
             .map_err(|_| HttpReadError::BadRequest("non-UTF8 header value".to_string()))?
             .trim()
             .to_string();
-        if h.name.eq_ignore_ascii_case("Content-Length") {
-            let len = val
-                .parse::<usize>()
-                .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".to_string()))?;
-            if len > MAX_POST_BODY_BYTES {
-                return Err(HttpReadError::BodyTooLarge);
-            }
-            content_length = Some(len);
-        } else if h.name.eq_ignore_ascii_case("Transfer-Encoding") {
-            if val.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-        } else if h.name.eq_ignore_ascii_case("Expect") {
-            if val.eq_ignore_ascii_case("100-continue") {
-                expect_100 = true;
-            }
-        } else if h.name.eq_ignore_ascii_case("Connection") {
-            conn_hdr = Some(val.to_ascii_lowercase());
-        }
+        apply_parsed_header(h.name, &val, &mut meta)?;
         headers.push((h.name.to_string(), val));
     }
-
-    let keep_alive = match conn_hdr.as_deref() {
-        Some(v) if v.contains("close") => false,
-        Some(v) if v.contains("keep-alive") => true,
-        _ => version >= 1,
-    };
 
     Ok(ParsedHead {
         method,
@@ -552,25 +567,29 @@ fn parse_http_head(raw: &[u8]) -> Result<ParsedHead, HttpReadError> {
         path,
         version,
         headers,
-        content_length,
-        chunked,
-        expect_100,
-        keep_alive,
+        content_length: meta.content_length,
+        chunked: meta.chunked,
+        expect_100: meta.expect_100,
+        keep_alive: resolve_keep_alive(version, meta.conn_hdr.as_deref()),
     })
+}
+
+fn read_chunk_size(reader: &mut impl BufRead, line: &mut String) -> Result<usize, HttpReadError> {
+    line.clear();
+    let n = reader.read_line(line).map_err(HttpReadError::Io)?;
+    if n == 0 {
+        return Err(HttpReadError::BadRequest("unexpected EOF in chunked body".to_string()));
+    }
+    let hex_part = line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or("").trim();
+    usize::from_str_radix(hex_part, 16)
+        .map_err(|_| HttpReadError::BadRequest("invalid chunk size".to_string()))
 }
 
 fn read_chunked_body(reader: &mut impl BufRead, max_bytes: usize) -> Result<Vec<u8>, HttpReadError> {
     let mut body = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(HttpReadError::Io)?;
-        if n == 0 {
-            return Err(HttpReadError::BadRequest("unexpected EOF in chunked body".to_string()));
-        }
-        let hex_part = line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| HttpReadError::BadRequest("invalid chunk size".to_string()))?;
+        let chunk_len = read_chunk_size(reader, &mut line)?;
         if chunk_len == 0 {
             drain_chunk_trailers(reader)?;
             return Ok(body);
@@ -651,23 +670,23 @@ pub fn write_http_response(
         "Content-Length: {}\r\nConnection: {conn}\r\n\r\n",
         resp.body.len()
     );
-    writer.write_all(head.as_bytes())?;
-    if !resp.body.is_empty() {
-        writer.write_all(&resp.body)?;
-    }
+    let mut out = head.into_bytes();
+    out.extend_from_slice(&resp.body);
+    writer.write_all(&out)?;
     writer.flush()
 }
 
-fn write_sse_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
-    let mut prefix = String::with_capacity(16);
+fn write_sse_chunk(writer: &mut impl Write, data: &[u8]) -> std::io::Result<()> {
+    let mut prefix = String::with_capacity(16 + data.len() + 2);
     let _ = write!(prefix, "{:x}\r\n", data.len());
-    stream.write_all(prefix.as_bytes())?;
-    stream.write_all(data)?;
-    stream.write_all(b"\r\n")?;
-    stream.flush()
+    let mut out = prefix.into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+    writer.write_all(&out)?;
+    writer.flush()
 }
 
-fn serve_sse_stream(stream: &mut TcpStream, state: &AppState, session_id: &str) {
+fn write_sse_head(stream: &mut TcpStream, session_id: &str) -> std::io::Result<()> {
     let mut head = String::from(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/event-stream\r\n\
@@ -679,32 +698,37 @@ fn serve_sse_stream(stream: &mut TcpStream, state: &AppState, session_id: &str) 
         let _ = write!(head, "{MCP_SESSION_HEADER}: {session_id}\r\n");
     }
     head.push_str("\r\n");
-    if stream.write_all(head.as_bytes()).is_err()
-        || write_sse_chunk(stream, b": connected\n\n").is_err()
-    {
+    stream.write_all(head.as_bytes())?;
+    write_sse_chunk(stream, b": connected\n\n")
+}
+
+fn sse_handle_ready(stream: &mut TcpStream) -> bool {
+    if is_tcp_peer_closed(stream.as_raw_fd()) {
+        return false;
+    }
+    let mut discard = [0u8; 256];
+    let _ = stream.read(&mut discard);
+    true
+}
+
+fn sse_handle_timeout(writer: &mut impl Write, state: &AppState, session_id: &str) -> bool {
+    let valid = session_id.is_empty() || state.sessions.touch(session_id);
+    valid && write_sse_chunk(writer, b": keepalive\n\n").is_ok()
+}
+
+fn sse_poll_step(stream: &mut TcpStream, state: &AppState, session_id: &str) -> bool {
+    match poll_fd_or_wake(stream.as_raw_fd(), state.shutdown.wake_fd(), 25_000) {
+        PollOutcome::Ready => sse_handle_ready(stream),
+        PollOutcome::Timeout => sse_handle_timeout(stream, state, session_id),
+        PollOutcome::Woken | PollOutcome::PeerClosed | PollOutcome::Error(_) => false,
+    }
+}
+
+fn serve_sse_stream(stream: &mut TcpStream, state: &AppState, session_id: &str) {
+    if write_sse_head(stream, session_id).is_err() {
         return;
     }
-
-    loop {
-        match poll_fd_or_wake(stream.as_raw_fd(), state.shutdown.wake_fd(), 25_000) {
-            PollOutcome::Woken | PollOutcome::PeerClosed | PollOutcome::Error(_) => break,
-            PollOutcome::Ready => {
-                if is_tcp_peer_closed(stream.as_raw_fd()) {
-                    break;
-                }
-                let mut discard = [0u8; 256];
-                let _ = stream.read(&mut discard);
-            }
-            PollOutcome::Timeout => {
-                if !session_id.is_empty() && !state.sessions.touch(session_id) {
-                    break;
-                }
-                if write_sse_chunk(stream, b": keepalive\n\n").is_err() {
-                    break;
-                }
-            }
-        }
-    }
+    while sse_poll_step(stream, state, session_id) {}
 }
 
 fn send_read_error(writer: &mut impl Write, err: &HttpReadError) {
@@ -720,55 +744,78 @@ fn send_read_error(writer: &mut impl Write, err: &HttpReadError) {
     let _ = write_http_response(writer, &resp, false);
 }
 
+fn wait_for_request_bytes(reader: &BufReader<TcpStream>, state: &AppState) -> bool {
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    matches!(
+        poll_fd_or_wake(reader.get_ref().as_raw_fd(), state.shutdown.wake_fd(), 60_000),
+        PollOutcome::Ready
+    )
+}
+
+enum ConnStep {
+    Continue,
+    UpgradeSse(String),
+    Close,
+}
+
+fn dispatch_conn_request(
+    reader: &mut BufReader<TcpStream>,
+    state: &AppState,
+    req: HttpRequest,
+    keep_alive: bool,
+) -> ConnStep {
+    if req.method == "GET" && req.path == state.mcp_path {
+        state.tasks.touch_activity();
+        if handle_sse_connection(state, reader.get_mut(), &req, keep_alive) {
+            return ConnStep::UpgradeSse(req.header(MCP_SESSION_HEADER).to_string());
+        }
+        return if keep_alive { ConnStep::Continue } else { ConnStep::Close };
+    }
+    let resp = handle_http_request(state, req);
+    if write_http_response(reader.get_mut(), &resp, keep_alive).is_ok() && keep_alive {
+        ConnStep::Continue
+    } else {
+        ConnStep::Close
+    }
+}
+
+fn read_conn_request(reader: &mut BufReader<TcpStream>) -> Option<(HttpRequest, bool)> {
+    let mut stream_100 = reader.get_ref().try_clone().ok();
+    let mut on_100 = || {
+        if let Some(ref mut s) = stream_100 {
+            let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = s.flush();
+        }
+    };
+    match read_http_request(reader, &mut on_100) {
+        Ok(Some(pair)) => Some(pair),
+        Ok(None) => None,
+        Err(err) => {
+            send_read_error(reader.get_mut(), &err);
+            None
+        }
+    }
+}
+
 pub fn serve_connection(stream: TcpStream, state: Arc<AppState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream);
 
-    loop {
-        if reader.buffer().is_empty()
-            && !matches!(
-                poll_fd_or_wake(reader.get_ref().as_raw_fd(), state.shutdown.wake_fd(), 60_000),
-                PollOutcome::Ready
-            )
-        {
+    while wait_for_request_bytes(&reader, &state) {
+        let Some((req, keep_alive)) = read_conn_request(&mut reader) else {
             break;
-        }
-
-        let mut stream_100 = reader.get_ref().try_clone().ok();
-        let mut on_100 = || {
-            if let Some(ref mut s) = stream_100 {
-                let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                let _ = s.flush();
-            }
         };
-
-        let (req, keep_alive) = match read_http_request(&mut reader, &mut on_100) {
-            Ok(Some(pair)) => pair,
-            Ok(None) => break,
-            Err(err) => {
-                send_read_error(reader.get_mut(), &err);
-                break;
-            }
-        };
-
-        if req.method == "GET" && req.path == state.mcp_path {
-            state.tasks.touch_activity();
-            if handle_sse_connection(&state, reader.get_mut(), &req, keep_alive) {
+        match dispatch_conn_request(&mut reader, &state, req, keep_alive) {
+            ConnStep::Continue => {}
+            ConnStep::Close => break,
+            ConnStep::UpgradeSse(sid) => {
                 let mut tcp = reader.into_inner();
-                let sid = req.header(MCP_SESSION_HEADER).to_string();
                 serve_sse_stream(&mut tcp, &state, &sid);
                 break;
             }
-            if !keep_alive {
-                break;
-            }
-            continue;
-        }
-
-        let resp = handle_http_request(&state, req);
-        if write_http_response(reader.get_mut(), &resp, keep_alive).is_err() || !keep_alive {
-            break;
         }
     }
 }
@@ -906,5 +953,45 @@ mod tests {
         assert!(text.contains("Mcp-Session-Id: mcp-1\r\n"));
         assert!(text.contains("Connection: keep-alive\r\n"));
         assert!(text.ends_with("\r\n\r\n{\"ok\":true}"));
+    }
+
+    #[test]
+    fn test_sse_handle_timeout() {
+        use crate::config::ShellCommand;
+        use crate::safety::CommandFilter;
+        use crate::task::TaskConfig;
+
+        let tasks = Arc::new(TaskManager::new(TaskConfig {
+            shell: ShellCommand {
+                bin: "/bin/sh".into(),
+                flag: "-c".into(),
+            },
+            default_timeout_sec: 10,
+            max_concurrent: 1,
+            max_tasks: 10,
+            task_ttl: Duration::from_secs(60),
+            filter: CommandFilter::new(false, &[]).unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        }));
+        let sessions = Arc::new(SessionStore::new(DEFAULT_SESSION_TTL));
+        let sid = sessions.create();
+        let state = AppState {
+            dispatcher: Arc::new(McpDispatcher::new(Arc::clone(&tasks), "mcprun".into())),
+            tasks,
+            sessions: Arc::clone(&sessions),
+            mcp_path: "/mcp".into(),
+            shutdown: ShutdownSignal::new().unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        };
+
+        let mut out = Vec::new();
+        assert!(sse_handle_timeout(&mut out, &state, ""));
+        assert!(String::from_utf8(out).unwrap().contains(": keepalive\n\n"));
+
+        let mut out2 = Vec::new();
+        assert!(sse_handle_timeout(&mut out2, &state, &sid));
+        assert!(!sse_handle_timeout(&mut out2, &state, "missing-sid"));
     }
 }

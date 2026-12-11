@@ -137,6 +137,9 @@ pub enum CliAction {
     PrintAndExit(String),
 }
 
+type FieldSetter<T> = (&'static str, fn(&mut Cli, T));
+type FlagAction = (&'static str, fn(&mut Cli));
+
 impl Cli {
     pub fn parse_env_and_args() -> Result<CliAction, String> {
         Self::parse_with_env(std::env::args().skip(1), |k| std::env::var(k).ok())
@@ -159,64 +162,82 @@ impl Cli {
             if let Some(text) = check_info_flag(&arg) {
                 return Ok(CliAction::PrintAndExit(text));
             }
-            if !arg.starts_with('-') || arg == "-" {
-                return Err(format!("unexpected positional argument: {arg}"));
-            }
-            let (flag, inline) = match arg.split_once('=') {
-                Some((k, v)) => (k, Some(v)),
-                None => (arg.as_str(), None),
-            };
-            if !apply_string_flag(&mut cli, flag, inline, &mut iter)?
-                && !apply_other_flag(&mut cli, flag, inline, &mut iter)?
-            {
-                return Err(format!("unknown argument: {flag}\n\n{}", help_text()));
-            }
+            apply_cli_arg(&mut cli, &arg, &mut iter)?;
         }
         Ok(CliAction::Run(cli))
     }
 
     fn from_env(env: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut cli = Self::default();
-        if let Some(v) = env_non_empty(env, "MCPRUN_ADDR") {
-            cli.addr = v;
-        }
-        if let Some(v) = env_non_empty(env, "MCPRUN_PATH") {
-            cli.path = v;
-        }
-        if let Some(v) = env_non_empty(env, "MCPRUN_NAME") {
-            cli.name = v;
-        }
-        if let Some(v) = env_non_empty(env, "MCPRUN_SHELL") {
-            cli.shell = Some(v);
-        }
-        if let Some(v) = env_non_empty(env, "MCPRUN_IDLE_TIMEOUT") {
-            cli.idle_timeout = Some(v);
+        const STR_ENVS: &[FieldSetter<String>] = &[
+            ("MCPRUN_ADDR", |c, v| c.addr = v),
+            ("MCPRUN_PATH", |c, v| c.path = v),
+            ("MCPRUN_NAME", |c, v| c.name = v),
+            ("MCPRUN_SHELL", |c, v| c.shell = Some(v)),
+            ("MCPRUN_IDLE_TIMEOUT", |c, v| c.idle_timeout = Some(v)),
+        ];
+        for &(key, setter) in STR_ENVS {
+            if let Some(v) = env_non_empty(env, key) {
+                setter(&mut cli, v);
+            }
         }
         cli.apply_numeric_env(env)?;
+        cli.apply_bool_env(env)?;
         Ok(cli)
     }
 
     fn apply_numeric_env(&mut self, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
-        if let Some(v) = env_parse_int(env, "MCPRUN_TIMEOUT")? {
-            self.timeout = v;
+        const U64_ENVS: &[FieldSetter<u64>] = &[
+            ("MCPRUN_TIMEOUT", |c, v| c.timeout = v),
+            ("MCPRUN_TASK_TTL", |c, v| c.task_ttl = v),
+        ];
+        for &(key, setter) in U64_ENVS {
+            if let Some(v) = env_parse_int(env, key)? {
+                setter(self, v);
+            }
         }
-        if let Some(v) = env_parse_int(env, "MCPRUN_MAX_CONCURRENT")? {
-            self.max_concurrent = v;
-        }
-        if let Some(v) = env_parse_int(env, "MCPRUN_MAX_TASKS")? {
-            self.max_tasks = v;
-        }
-        if let Some(v) = env_parse_int(env, "MCPRUN_TASK_TTL")? {
-            self.task_ttl = v;
-        }
-        if let Some(v) = env_bool(env, "MCPRUN_ALLOW_DANGEROUS")? {
-            self.allow_dangerous = v;
-        }
-        if let Some(v) = env_bool(env, "MCPRUN_VERBOSE")? {
-            self.verbose = v;
+        const USIZE_ENVS: &[FieldSetter<usize>] = &[
+            ("MCPRUN_MAX_CONCURRENT", |c, v| c.max_concurrent = v),
+            ("MCPRUN_MAX_TASKS", |c, v| c.max_tasks = v),
+        ];
+        for &(key, setter) in USIZE_ENVS {
+            if let Some(v) = env_parse_int(env, key)? {
+                setter(self, v);
+            }
         }
         Ok(())
     }
+
+    fn apply_bool_env(&mut self, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        const BOOL_ENVS: &[FieldSetter<bool>] = &[
+            ("MCPRUN_ALLOW_DANGEROUS", |c, v| c.allow_dangerous = v),
+            ("MCPRUN_VERBOSE", |c, v| c.verbose = v),
+        ];
+        for &(key, setter) in BOOL_ENVS {
+            if let Some(v) = env_bool(env, key)? {
+                setter(self, v);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn apply_cli_arg(
+    cli: &mut Cli,
+    arg: &str,
+    iter: &mut impl Iterator<Item = String>,
+) -> Result<(), String> {
+    if !arg.starts_with('-') || arg == "-" {
+        return Err(format!("unexpected positional argument: {arg}"));
+    }
+    let (flag, inline) = match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
+    };
+    if apply_string_flag(cli, flag, inline, iter)? || apply_other_flag(cli, flag, inline, iter)? {
+        return Ok(());
+    }
+    Err(format!("unknown argument: {flag}\n\n{}", help_text()))
 }
 
 fn check_info_flag(arg: &str) -> Option<String> {
@@ -297,15 +318,18 @@ fn apply_string_flag(
     inline: Option<&str>,
     args: &mut impl Iterator<Item = String>,
 ) -> Result<bool, String> {
-    match flag {
-        "--addr" => cli.addr = take_value(flag, inline, args)?,
-        "--path" => cli.path = take_value(flag, inline, args)?,
-        "--name" => cli.name = take_value(flag, inline, args)?,
-        "--shell" => cli.shell = Some(take_value(flag, inline, args)?),
-        "--idle-timeout" => cli.idle_timeout = Some(take_value(flag, inline, args)?),
-        "--block-pattern" => cli.block_patterns.push(take_value(flag, inline, args)?),
-        _ => return Ok(false),
-    }
+    const FLAGS: &[FieldSetter<String>] = &[
+        ("--addr", |c, v| c.addr = v),
+        ("--path", |c, v| c.path = v),
+        ("--name", |c, v| c.name = v),
+        ("--shell", |c, v| c.shell = Some(v)),
+        ("--idle-timeout", |c, v| c.idle_timeout = Some(v)),
+        ("--block-pattern", |c, v| c.block_patterns.push(v)),
+    ];
+    let Some((_, setter)) = FLAGS.iter().find(|(k, _)| *k == flag) else {
+        return Ok(false);
+    };
+    setter(cli, take_value(flag, inline, args)?);
     Ok(true)
 }
 
@@ -315,21 +339,35 @@ fn apply_other_flag(
     inline: Option<&str>,
     args: &mut impl Iterator<Item = String>,
 ) -> Result<bool, String> {
-    match flag {
-        "--timeout" => cli.timeout = parse_int_flag(flag, inline, args)?,
-        "--max-concurrent" => cli.max_concurrent = parse_int_flag(flag, inline, args)?,
-        "--max-tasks" => cli.max_tasks = parse_int_flag(flag, inline, args)?,
-        "--task-ttl" => cli.task_ttl = parse_int_flag(flag, inline, args)?,
-        "--allow-dangerous" => {
-            reject_inline_value(flag, inline)?;
-            cli.allow_dangerous = true;
-        }
-        "--verbose" => {
-            reject_inline_value(flag, inline)?;
-            cli.verbose = true;
-        }
-        _ => return Ok(false),
+    const U64_FLAGS: &[FieldSetter<u64>] = &[
+        ("--timeout", |c, v| c.timeout = v),
+        ("--task-ttl", |c, v| c.task_ttl = v),
+    ];
+    if let Some((_, setter)) = U64_FLAGS.iter().find(|(k, _)| *k == flag) {
+        setter(cli, parse_int_flag(flag, inline, args)?);
+        return Ok(true);
     }
+    const USIZE_FLAGS: &[FieldSetter<usize>] = &[
+        ("--max-concurrent", |c, v| c.max_concurrent = v),
+        ("--max-tasks", |c, v| c.max_tasks = v),
+    ];
+    if let Some((_, setter)) = USIZE_FLAGS.iter().find(|(k, _)| *k == flag) {
+        setter(cli, parse_int_flag(flag, inline, args)?);
+        return Ok(true);
+    }
+    apply_bool_flag(cli, flag, inline)
+}
+
+fn apply_bool_flag(cli: &mut Cli, flag: &str, inline: Option<&str>) -> Result<bool, String> {
+    const BOOL_FLAGS: &[FlagAction] = &[
+        ("--allow-dangerous", |c| c.allow_dangerous = true),
+        ("--verbose", |c| c.verbose = true),
+    ];
+    let Some((_, setter)) = BOOL_FLAGS.iter().find(|(k, _)| *k == flag) else {
+        return Ok(false);
+    };
+    reject_inline_value(flag, inline)?;
+    setter(cli);
     Ok(true)
 }
 
@@ -765,6 +803,26 @@ mod tests {
         assert!(cli.allow_dangerous);
         assert!(cli.verbose);
         assert_eq!(cli.block_patterns, vec!["foo", "bar"]);
+
+        let flag_cli = Cli::parse_from_slice(&[
+            "--path=/p",
+            "--name=n",
+            "--shell=/bin/bash",
+            "--idle-timeout=3m",
+            "--timeout=12",
+            "--max-concurrent=2",
+            "--max-tasks=50",
+            "--task-ttl=90",
+            "--allow-dangerous",
+            "--verbose",
+        ])
+        .unwrap();
+        assert_eq!(flag_cli.timeout, 12);
+        assert_eq!(flag_cli.max_concurrent, 2);
+        assert_eq!(flag_cli.max_tasks, 50);
+        assert_eq!(flag_cli.task_ttl, 90);
+        assert!(flag_cli.allow_dangerous);
+        assert!(flag_cli.verbose);
 
         let help = Cli::parse_with_env(["--help".to_string()], |_| None).unwrap();
         assert!(matches!(help, CliAction::PrintAndExit(s) if s.contains("--addr")));

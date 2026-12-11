@@ -280,4 +280,27 @@ mod tests {
         drop(p1);
         assert!(sem.acquire_unless(|| false).is_some());
     }
+
+    #[test]
+    fn test_is_tcp_peer_closed_via_socketpair() {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
+        assert!(!is_tcp_peer_closed(fds[0]));
+        unsafe {
+            libc::write(fds[1], b"a".as_ptr().cast(), 1);
+        }
+        assert!(!is_tcp_peer_closed(fds[0]));
+        let mut drain = [0u8; 1];
+        unsafe {
+            libc::read(fds[0], drain.as_mut_ptr().cast(), 1);
+            libc::close(fds[1]);
+        }
+        assert!(is_tcp_peer_closed(fds[0]));
+        unsafe {
+            libc::close(fds[0]);
+        }
+    }
 }

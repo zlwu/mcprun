@@ -277,6 +277,7 @@ mod tests {
         let input = "\x1b]0;title\x07\x1b[32mhello\x1b[0m\r\nstep 1\rstep 2\x1bM!\n";
         assert_eq!(strip_ansi(input), "hello\nstep 2!\n");
         assert_eq!(strip_ansi("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(strip_ansi("\x1b[2 qhi\x1bM!"), "hi!");
         assert_eq!(strip_ansi("中文\x1b[31m红字\x1b[0m\x1b"), "中文红字\x1b");
         assert_eq!(strip_ansi("\x1b]unterminated"), "\x1b]unterminated");
         assert_eq!(strip_ansi("\x1b[31;12"), "\x1b[31;12");

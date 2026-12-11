@@ -405,6 +405,35 @@ fn test_ring_buffer_truncation_via_run_cmd() {
     assert!(lines[4].starts_with("line-06000-"), "last line={}", lines[4]);
 }
 
+fn read_http_keepalive_response(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let head_end = loop {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP headers");
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head_str = String::from_utf8_lossy(&raw[..head_end]);
+    let content_len = head_str
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("Content-Length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while raw.len() < head_end + content_len {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP body");
+        raw.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8_lossy(&raw[..head_end + content_len]).into_owned()
+}
+
 #[test]
 fn test_http_options_405_health_and_sse_over_tcp() {
     let (app, _tasks, _tx) = test_app("mcprun");
@@ -431,6 +460,12 @@ fn test_http_options_405_health_and_sse_over_tcp() {
     // GET /mcp with Accept: application/json -> 406
     let bad_resp = send_req(&app, "GET", "/mcp", vec![("Accept", "application/json")], "");
     assert_eq!(bad_resp.status, 406);
+
+    // GET /mcp with valid Accept -> 200 text/event-stream
+    let ok_sse = send_req(&app, "GET", "/mcp", vec![("Accept", "text/event-stream")], "");
+    assert_eq!(ok_sse.status, 200);
+    assert_eq!(ok_sse.header("Content-Type"), "text/event-stream");
+    assert_eq!(ok_sse.body, b": connected\n\n");
 
     // GET /mcp with unknown Mcp-Session-Id -> 404
     let unknown_sse = send_req(
@@ -485,10 +520,9 @@ fn test_http_options_405_health_and_sse_over_tcp() {
     keep_stream
         .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .unwrap();
-    let mut buf = [0u8; 2048];
-    let n = keep_stream.read(&mut buf).unwrap();
-    let first_resp = String::from_utf8_lossy(&buf[..n]);
+    let first_resp = read_http_keepalive_response(&mut keep_stream);
     assert!(first_resp.contains("200 OK") && first_resp.contains("\"status\":\"ok\""), "{first_resp}");
+    let mut buf = [0u8; 2048];
 
     let chunk_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
     let chunk_req = format!(
@@ -532,6 +566,17 @@ fn test_http_options_405_health_and_sse_over_tcp() {
     );
 
     drop(stream);
+
+    // Malformed HTTP request over TCP triggers 400 Bad Request (covers send_read_error)
+    let mut bad_tcp = TcpStream::connect(addr).unwrap();
+    bad_tcp
+        .write_all(b"NOT_HTTP\r\n\r\n")
+        .unwrap();
+    let mut bad_resp_buf = Vec::new();
+    bad_tcp.read_to_end(&mut bad_resp_buf).unwrap();
+    let bad_resp_str = String::from_utf8_lossy(&bad_resp_buf);
+    assert!(bad_resp_str.contains("400 Bad Request"), "{bad_resp_str}");
+
     shutdown.trigger();
     assert!(srv_handle.join().unwrap().is_ok());
 }
