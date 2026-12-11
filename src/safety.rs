@@ -1,4 +1,4 @@
-use regex::Regex;
+use regex_lite::Regex;
 
 /// Built-in dangerous command patterns blocked by default.
 pub const DEFAULT_DANGEROUS_PATTERNS: &[&str] = &[
@@ -20,7 +20,7 @@ pub struct CommandFilter {
 impl CommandFilter {
     /// Builds a `CommandFilter`. Includes `DEFAULT_DANGEROUS_PATTERNS` unless `allow_dangerous`
     /// is true, and always compiles `extra_patterns`.
-    pub fn new(allow_dangerous: bool, extra_patterns: &[String]) -> Result<Self, regex::Error> {
+    pub fn new(allow_dangerous: bool, extra_patterns: &[String]) -> Result<Self, regex_lite::Error> {
         let mut rules = Vec::new();
         if !allow_dangerous {
             for &pat in DEFAULT_DANGEROUS_PATTERNS {

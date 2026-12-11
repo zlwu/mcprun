@@ -3,7 +3,7 @@ use crate::ansi::{
 };
 use crate::config::{ShellCommand, TailLines, WaitSec, generate_id, wait_watch_true};
 use crate::safety::CommandFilter;
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::os::unix::process::ExitStatusExt;
@@ -78,11 +78,11 @@ pub struct TaskRecord {
     pub status: TaskStatus,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -111,7 +111,7 @@ pub struct TaskListResponse {
 pub struct HealthResponse {
     pub status: &'static str,
     pub pid: u32,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub uptime_sec: i64,
     pub active_tasks: usize,
     pub total_tasks: usize,
@@ -144,7 +144,7 @@ struct TaskMeta {
     task_id: String,
     command: String,
     cwd: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -152,14 +152,14 @@ enum TaskState {
     Queued,
     Running {
         pid: Option<u32>,
-        started_at: DateTime<Utc>,
+        started_at: Timestamp,
     },
     Finished {
         status: TaskStatus,
         pid: Option<u32>,
         exit_code: i32,
-        started_at: Option<DateTime<Utc>>,
-        finished_at: DateTime<Utc>,
+        started_at: Option<Timestamp>,
+        finished_at: Timestamp,
         error: Option<String>,
     },
 }
@@ -239,14 +239,14 @@ impl TaskEntry {
         }
     }
 
-    fn finish_before_run(&self, status: TaskStatus, exit_code: i32, started_at: Option<DateTime<Utc>>, error: String) {
+    fn finish_before_run(&self, status: TaskStatus, exit_code: i32, started_at: Option<Timestamp>, error: String) {
         let mut st = self.state.lock().unwrap();
         *st = TaskState::Finished {
             status,
             pid: None,
             exit_code,
             started_at,
-            finished_at: Utc::now(),
+            finished_at: Timestamp::now(),
             error: Some(error),
         };
     }
@@ -268,7 +268,7 @@ pub struct TaskManager {
     default_timeout_sec: u64,
     max_tasks: usize,
     task_ttl: Duration,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     started_instant: Instant,
     last_activity_ms: AtomicU64,
     logger: Logger,
@@ -286,7 +286,7 @@ impl TaskManager {
             default_timeout_sec: config.default_timeout_sec.max(1),
             max_tasks: config.max_tasks,
             task_ttl: config.task_ttl,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             started_instant: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             logger: config.logger,
@@ -344,7 +344,7 @@ impl TaskManager {
                 task_id: task_id.clone(),
                 command: cmd_owned.clone(),
                 cwd: cwd.clone(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
             },
             state: Mutex::new(TaskState::Queued),
             output: Arc::new(Mutex::new(RingBuffer::new(DEFAULT_RING_CAPACITY))),
@@ -397,7 +397,7 @@ impl TaskManager {
             return;
         };
 
-        let started_at = Utc::now();
+        let started_at = Timestamp::now();
         let start_inst = Instant::now();
         let mut child = match self.spawn_shell_child(&command, &cwd) {
             Ok(c) => c,
@@ -428,7 +428,7 @@ impl TaskManager {
         drain_pipe_handles(pipe_handles).await;
 
         let (status, exit_code, error) = classify_outcome(outcome, timeout_sec);
-        let finished_at = Utc::now();
+        let finished_at = Timestamp::now();
         *entry.state.lock().unwrap() = TaskState::Finished {
             status,
             pid: (pid > 0).then_some(pid),
@@ -674,9 +674,9 @@ impl TaskManager {
         .await;
     }
 
-    pub async fn prune(&self, now: DateTime<Utc>) -> usize {
+    pub async fn prune(&self, now: Timestamp) -> usize {
         let mut tasks = self.tasks.write().await;
-        let mut terminal_items: Vec<(String, DateTime<Utc>, u64)> = Vec::new();
+        let mut terminal_items: Vec<(String, Timestamp, u64)> = Vec::new();
         for (id, entry) in tasks.iter() {
             if let TaskState::Finished { finished_at, .. } = *entry.state.lock().unwrap() {
                 terminal_items.push((id.clone(), finished_at, entry.meta.seq));
@@ -786,18 +786,17 @@ pub fn classify_outcome(outcome: TaskOutcome, timeout_sec: u64) -> (TaskStatus, 
 }
 
 pub fn select_prune_ids(
-    items: &[(String, DateTime<Utc>, u64)],
+    items: &[(String, Timestamp, u64)],
     total_count: usize,
-    now: DateTime<Utc>,
+    now: Timestamp,
     task_ttl: Duration,
     max_tasks: usize,
 ) -> Vec<String> {
-    let ttl_chrono = chrono::Duration::from_std(task_ttl).unwrap_or(chrono::Duration::MAX);
     let mut to_remove = Vec::new();
     let mut kept = Vec::new();
 
     for (id, fin, seq) in items {
-        if !task_ttl.is_zero() && now.signed_duration_since(*fin) >= ttl_chrono {
+        if !task_ttl.is_zero() && now.elapsed_since(*fin) >= task_ttl {
             to_remove.push(id.clone());
         } else {
             kept.push((id.clone(), *fin, *seq));
@@ -1026,14 +1025,14 @@ mod tests {
     #[tokio::test]
     async fn test_prune_ttl_and_max_tasks() {
         let mgr = test_manager(4, 2, Duration::from_secs(60));
-        let now = Utc::now();
+        let now = Timestamp::now();
         for i in 1..=4u64 {
             let (cancel_tx, _) = watch::channel(false);
             let (done_tx, _) = watch::channel(true);
             let finished = if i == 1 {
-                now - chrono::Duration::seconds(120)
+                now.sub_duration(Duration::from_secs(120))
             } else {
-                now - chrono::Duration::seconds(10 - i as i64)
+                now.sub_duration(Duration::from_secs(10 - i))
             };
             let entry = Arc::new(TaskEntry {
                 meta: TaskMeta {

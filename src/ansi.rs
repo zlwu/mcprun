@@ -1,22 +1,70 @@
-use chrono::Local;
-use regex::Regex;
 use std::collections::VecDeque;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const DEFAULT_RING_CAPACITY: usize = 256 * 1024;
 
-fn ansi_escape_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\\-_]")
-            .unwrap()
-    })
+fn osc_len(rest: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    while i < rest.len() {
+        if rest[i] == 0x07 {
+            return Some(i + 1);
+        }
+        if rest[i] == 0x1b && rest.get(i + 1) == Some(&b'\\') {
+            return Some(i + 2);
+        }
+        if rest[i] == 0x1b {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn csi_len(rest: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    while i < rest.len() && matches!(rest[i], b'0'..=b'9' | b';' | b'?') {
+        i += 1;
+    }
+    while i < rest.len() && (0x20..=0x2f).contains(&rest[i]) {
+        i += 1;
+    }
+    (i < rest.len() && (0x40..=0x7e).contains(&rest[i])).then_some(i + 1)
+}
+
+fn ansi_escape_len(rest: &[u8]) -> Option<usize> {
+    let &next = rest.first()?;
+    if next == b']' {
+        return osc_len(rest);
+    }
+    if next == b'[' {
+        return csi_len(rest);
+    }
+    (matches!(next, b'@'..=b'Z' | b'\\' | b'-' | b'_')).then_some(1)
+}
+
+fn strip_ansi_escapes(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut copy_from = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && let Some(len) = ansi_escape_len(&bytes[i + 1..])
+        {
+            out.push_str(&s[copy_from..i]);
+            i += 1 + len;
+            copy_from = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&s[copy_from..]);
+    out
 }
 
 /// Removes ANSI escape sequences (OSC, CSI, 2-byte ESC) and normalizes CRLF / `\r` overwrites.
 pub fn strip_ansi(s: &str) -> String {
-    let stripped = ansi_escape_re().replace_all(s, "");
+    let stripped = strip_ansi_escapes(s);
     let mut normalized = stripped.replace("\r\n", "\n");
     if normalized.contains('\r') {
         normalized = normalized
@@ -155,7 +203,7 @@ impl Logger {
     }
 
     pub fn log(&self, msg: &str) {
-        let now = Local::now().format("%H:%M:%S").to_string();
+        let now = crate::time::format_local_hms();
         eprintln!("{}  {}", self.dim(&now), msg);
     }
 }
@@ -200,13 +248,13 @@ pub fn format_duration_brief(d: Duration) -> String {
     if ms < 1_000 {
         return format!("{ms}ms");
     }
-    let secs = d.as_secs_f64();
-    if secs < 60.0 {
-        return format!("{secs:.1}s");
+    let tenths = (ms + 50) / 100;
+    if tenths < 600 {
+        return format!("{}.{}s", tenths / 10, tenths % 10);
     }
-    let mins = (secs as u64) / 60;
-    let rem = secs - (mins as f64) * 60.0;
-    format!("{mins}m{rem:04.1}s")
+    let mins = tenths / 600;
+    let rem_tenths = tenths % 600;
+    format!("{mins}m{:02}.{}s", rem_tenths / 10, rem_tenths % 10)
 }
 
 pub fn short_preview(s: &str, max_chars: usize) -> String {
@@ -228,6 +276,10 @@ mod tests {
     fn test_strip_ansi_csi_osc_esc_and_cr() {
         let input = "\x1b]0;title\x07\x1b[32mhello\x1b[0m\r\nstep 1\rstep 2\x1bM!\n";
         assert_eq!(strip_ansi(input), "hello\nstep 2!\n");
+        assert_eq!(strip_ansi("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"), "link");
+        assert_eq!(strip_ansi("中文\x1b[31m红字\x1b[0m\x1b"), "中文红字\x1b");
+        assert_eq!(strip_ansi("\x1b]unterminated"), "\x1b]unterminated");
+        assert_eq!(strip_ansi("\x1b[31;12"), "\x1b[31;12");
     }
 
     #[test]

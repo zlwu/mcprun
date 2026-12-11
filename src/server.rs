@@ -101,7 +101,7 @@ async fn run_maintenance_tick(
     logger: &Logger,
 ) {
     sessions.prune(Instant::now());
-    tasks.prune(chrono::Utc::now()).await;
+    tasks.prune(crate::time::Timestamp::now()).await;
     let Some(limit) = idle_timeout else {
         return;
     };
