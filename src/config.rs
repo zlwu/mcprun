@@ -1,7 +1,7 @@
 use crate::safety::CommandFilter;
-use clap::Parser;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -96,60 +96,265 @@ impl ServerConfig {
     }
 }
 
-#[derive(Parser, Debug, Clone)]
-#[command(
-    name = "mcprun",
-    version,
-    about = "Lightweight MCP Streamable HTTP server for host shell command execution"
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
-    /// HTTP listen address (default 127.0.0.1:8765)
-    #[arg(long, default_value = DEFAULT_ADDR, env = "MCPRUN_ADDR")]
     pub addr: String,
-
-    /// MCP HTTP endpoint path (default /mcp)
-    #[arg(long, default_value = DEFAULT_MCP_PATH, env = "MCPRUN_PATH")]
     pub path: String,
-
-    /// MCP server name and display title (default mcprun)
-    #[arg(long, default_value = DEFAULT_SERVER_NAME, env = "MCPRUN_NAME")]
     pub name: String,
-
-    /// Shell binary override (defaults to /bin/zsh -lc, falling back to /bin/sh -c)
-    #[arg(long, env = "MCPRUN_SHELL")]
     pub shell: Option<String>,
-
-    /// Default command execution timeout in seconds
-    #[arg(long, default_value_t = 300, env = "MCPRUN_TIMEOUT")]
     pub timeout: u64,
-
-    /// Maximum concurrent running commands
-    #[arg(long, default_value_t = 8, env = "MCPRUN_MAX_CONCURRENT")]
     pub max_concurrent: usize,
-
-    /// Maximum terminal tasks retained in memory
-    #[arg(long, default_value_t = 200, env = "MCPRUN_MAX_TASKS")]
     pub max_tasks: usize,
-
-    /// Terminal task retention time in seconds
-    #[arg(long, default_value_t = 86400, env = "MCPRUN_TASK_TTL")]
     pub task_ttl: u64,
-
-    /// Idle auto-shutdown duration (e.g. 30m, 1h30m, 0 to disable)
-    #[arg(long, env = "MCPRUN_IDLE_TIMEOUT")]
     pub idle_timeout: Option<String>,
-
-    /// Disable the built-in dangerous command regex filter
-    #[arg(long, default_value_t = false, env = "MCPRUN_ALLOW_DANGEROUS")]
     pub allow_dangerous: bool,
-
-    /// Additional dangerous command regex pattern (repeatable)
-    #[arg(long = "block-pattern")]
     pub block_patterns: Vec<String>,
-
-    /// Enable verbose HTTP/RPC/command logging
-    #[arg(long, default_value_t = false, env = "MCPRUN_VERBOSE")]
     pub verbose: bool,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            addr: DEFAULT_ADDR.to_string(),
+            path: DEFAULT_MCP_PATH.to_string(),
+            name: DEFAULT_SERVER_NAME.to_string(),
+            shell: None,
+            timeout: 300,
+            max_concurrent: 8,
+            max_tasks: 200,
+            task_ttl: 86_400,
+            idle_timeout: None,
+            allow_dangerous: false,
+            block_patterns: Vec::new(),
+            verbose: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Run(Cli),
+    PrintAndExit(String),
+}
+
+impl Cli {
+    pub fn parse_env_and_args() -> Result<CliAction, String> {
+        Self::parse_with_env(std::env::args().skip(1), |k| std::env::var(k).ok())
+    }
+
+    pub fn parse_from_slice(args: &[&str]) -> Result<Self, String> {
+        match Self::parse_with_env(args.iter().map(|s| (*s).to_string()), |_| None)? {
+            CliAction::Run(cli) => Ok(cli),
+            CliAction::PrintAndExit(_) => Err("unexpected help/version flag".to_string()),
+        }
+    }
+
+    pub fn parse_with_env(
+        args: impl IntoIterator<Item = String>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<CliAction, String> {
+        let mut cli = Self::from_env(&env)?;
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            if let Some(text) = check_info_flag(&arg) {
+                return Ok(CliAction::PrintAndExit(text));
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                return Err(format!("unexpected positional argument: {arg}"));
+            }
+            let (flag, inline) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg.as_str(), None),
+            };
+            if !apply_string_flag(&mut cli, flag, inline, &mut iter)?
+                && !apply_other_flag(&mut cli, flag, inline, &mut iter)?
+            {
+                return Err(format!("unknown argument: {flag}\n\n{}", help_text()));
+            }
+        }
+        Ok(CliAction::Run(cli))
+    }
+
+    fn from_env(env: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut cli = Self::default();
+        if let Some(v) = env_non_empty(env, "MCPRUN_ADDR") {
+            cli.addr = v;
+        }
+        if let Some(v) = env_non_empty(env, "MCPRUN_PATH") {
+            cli.path = v;
+        }
+        if let Some(v) = env_non_empty(env, "MCPRUN_NAME") {
+            cli.name = v;
+        }
+        if let Some(v) = env_non_empty(env, "MCPRUN_SHELL") {
+            cli.shell = Some(v);
+        }
+        if let Some(v) = env_non_empty(env, "MCPRUN_IDLE_TIMEOUT") {
+            cli.idle_timeout = Some(v);
+        }
+        cli.apply_numeric_env(env)?;
+        Ok(cli)
+    }
+
+    fn apply_numeric_env(&mut self, env: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+        if let Some(v) = env_parse_int(env, "MCPRUN_TIMEOUT")? {
+            self.timeout = v;
+        }
+        if let Some(v) = env_parse_int(env, "MCPRUN_MAX_CONCURRENT")? {
+            self.max_concurrent = v;
+        }
+        if let Some(v) = env_parse_int(env, "MCPRUN_MAX_TASKS")? {
+            self.max_tasks = v;
+        }
+        if let Some(v) = env_parse_int(env, "MCPRUN_TASK_TTL")? {
+            self.task_ttl = v;
+        }
+        if let Some(v) = env_bool(env, "MCPRUN_ALLOW_DANGEROUS")? {
+            self.allow_dangerous = v;
+        }
+        if let Some(v) = env_bool(env, "MCPRUN_VERBOSE")? {
+            self.verbose = v;
+        }
+        Ok(())
+    }
+}
+
+fn check_info_flag(arg: &str) -> Option<String> {
+    match arg {
+        "-h" | "--help" => Some(help_text().to_string()),
+        "-V" | "--version" => Some(version_text()),
+        _ => None,
+    }
+}
+
+fn env_non_empty(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key).filter(|v| !v.is_empty())
+}
+
+fn env_parse_int<T: FromStr>(
+    env: &impl Fn(&str) -> Option<String>,
+    key: &str,
+) -> Result<Option<T>, String>
+where
+    T::Err: std::fmt::Display,
+{
+    let Some(raw) = env_non_empty(env, key) else {
+        return Ok(None);
+    };
+    raw.parse::<T>()
+        .map(Some)
+        .map_err(|e| format!("invalid {key}={raw:?}: {e}"))
+}
+
+fn env_bool(env: &impl Fn(&str) -> Option<String>, key: &str) -> Result<Option<bool>, String> {
+    let Some(raw) = env(key) else {
+        return Ok(None);
+    };
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "false" | "0" | "no" | "off" => Ok(Some(false)),
+        "true" | "1" | "yes" | "on" => Ok(Some(true)),
+        _ => Err(format!("invalid boolean {key}={raw:?}")),
+    }
+}
+
+fn take_value(
+    flag: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    match inline {
+        Some(v) => Ok(v.to_string()),
+        None => args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}")),
+    }
+}
+
+fn parse_int_flag<T: FromStr>(
+    flag: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    let raw = take_value(flag, inline, args)?;
+    raw.parse::<T>()
+        .map_err(|e| format!("invalid value {raw:?} for {flag}: {e}"))
+}
+
+fn reject_inline_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("flag {flag} does not accept a value"));
+    }
+    Ok(())
+}
+
+fn apply_string_flag(
+    cli: &mut Cli,
+    flag: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<bool, String> {
+    match flag {
+        "--addr" => cli.addr = take_value(flag, inline, args)?,
+        "--path" => cli.path = take_value(flag, inline, args)?,
+        "--name" => cli.name = take_value(flag, inline, args)?,
+        "--shell" => cli.shell = Some(take_value(flag, inline, args)?),
+        "--idle-timeout" => cli.idle_timeout = Some(take_value(flag, inline, args)?),
+        "--block-pattern" => cli.block_patterns.push(take_value(flag, inline, args)?),
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn apply_other_flag(
+    cli: &mut Cli,
+    flag: &str,
+    inline: Option<&str>,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<bool, String> {
+    match flag {
+        "--timeout" => cli.timeout = parse_int_flag(flag, inline, args)?,
+        "--max-concurrent" => cli.max_concurrent = parse_int_flag(flag, inline, args)?,
+        "--max-tasks" => cli.max_tasks = parse_int_flag(flag, inline, args)?,
+        "--task-ttl" => cli.task_ttl = parse_int_flag(flag, inline, args)?,
+        "--allow-dangerous" => {
+            reject_inline_value(flag, inline)?;
+            cli.allow_dangerous = true;
+        }
+        "--verbose" => {
+            reject_inline_value(flag, inline)?;
+            cli.verbose = true;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub fn version_text() -> String {
+    format!("mcprun {}\n", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn help_text() -> &'static str {
+    "Lightweight MCP Streamable HTTP server for host shell command execution\n\n\
+Usage: mcprun [OPTIONS]\n\n\
+Options:\n\
+  --addr <ADDR>            HTTP listen address [env: MCPRUN_ADDR] [default: 127.0.0.1:8765]\n\
+  --path <PATH>            MCP HTTP endpoint path [env: MCPRUN_PATH] [default: /mcp]\n\
+  --name <NAME>            MCP server name and title [env: MCPRUN_NAME] [default: mcprun]\n\
+  --shell <SHELL>          Shell binary override [env: MCPRUN_SHELL]\n\
+  --timeout <SEC>          Default command timeout in seconds [env: MCPRUN_TIMEOUT] [default: 300]\n\
+  --max-concurrent <N>     Maximum concurrent commands [env: MCPRUN_MAX_CONCURRENT] [default: 8]\n\
+  --max-tasks <N>          Maximum terminal tasks retained [env: MCPRUN_MAX_TASKS] [default: 200]\n\
+  --task-ttl <SEC>         Terminal task retention seconds [env: MCPRUN_TASK_TTL] [default: 86400]\n\
+  --idle-timeout <DUR>     Idle auto-shutdown duration (e.g. 30m, 0 to disable) [env: MCPRUN_IDLE_TIMEOUT]\n\
+  --allow-dangerous        Disable built-in dangerous command filter [env: MCPRUN_ALLOW_DANGEROUS]\n\
+  --block-pattern <RE>     Extra dangerous command regex pattern (repeatable)\n\
+  --verbose                Enable verbose HTTP/RPC/command logging [env: MCPRUN_VERBOSE]\n\
+  -h, --help               Print help\n\
+  -V, --version            Print version\n"
 }
 
 /// Normalizes the MCP HTTP endpoint path (empty -> `/mcp`, ensures leading `/`).
@@ -518,14 +723,78 @@ mod tests {
         let default_sh = resolve_shell(Some("   "));
         assert!(!default_sh.bin.is_empty());
 
-        let cli = Cli::parse_from(["mcprun", "--path", "api", "--name", "  ", "--idle-timeout", "5m"]);
+        let cli = Cli::parse_from_slice(&["--path", "api", "--name", "  ", "--idle-timeout", "5m"]).unwrap();
         let cfg = ServerConfig::from_cli(cli).unwrap();
         assert_eq!(cfg.mcp_path, "/api");
         assert_eq!(cfg.server_name, DEFAULT_SERVER_NAME);
         assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(300)));
 
-        let bad_cli = Cli::parse_from(["mcprun", "--block-pattern", "["]);
+        let bad_cli = Cli::parse_from_slice(&["--block-pattern", "["]).unwrap();
         assert!(ServerConfig::from_cli(bad_cli).is_err());
+    }
+
+    #[test]
+    fn test_cli_env_flags_and_errors() {
+        let env_map = |k: &str| match k {
+            "MCPRUN_ADDR" => Some("0.0.0.0:9000".to_string()),
+            "MCPRUN_PATH" => Some("custom".to_string()),
+            "MCPRUN_NAME" => Some("env-srv".to_string()),
+            "MCPRUN_SHELL" => Some("/bin/sh".to_string()),
+            "MCPRUN_TIMEOUT" => Some("45".to_string()),
+            "MCPRUN_MAX_CONCURRENT" => Some("3".to_string()),
+            "MCPRUN_MAX_TASKS" => Some("99".to_string()),
+            "MCPRUN_TASK_TTL" => Some("120".to_string()),
+            "MCPRUN_IDLE_TIMEOUT" => Some("10m".to_string()),
+            "MCPRUN_ALLOW_DANGEROUS" => Some("true".to_string()),
+            "MCPRUN_VERBOSE" => Some("1".to_string()),
+            _ => None,
+        };
+        let CliAction::Run(cli) = Cli::parse_with_env(
+            ["--addr=127.0.0.1:7000", "--block-pattern", "foo", "--block-pattern=bar"]
+                .into_iter()
+                .map(str::to_string),
+            env_map,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(cli.addr, "127.0.0.1:7000");
+        assert_eq!(cli.path, "custom");
+        assert_eq!(cli.name, "env-srv");
+        assert_eq!(cli.shell.as_deref(), Some("/bin/sh"));
+        assert_eq!(cli.timeout, 45);
+        assert_eq!(cli.max_concurrent, 3);
+        assert_eq!(cli.max_tasks, 99);
+        assert_eq!(cli.task_ttl, 120);
+        assert_eq!(cli.idle_timeout.as_deref(), Some("10m"));
+        assert!(cli.allow_dangerous);
+        assert!(cli.verbose);
+        assert_eq!(cli.block_patterns, vec!["foo", "bar"]);
+
+        let help = Cli::parse_with_env(["--help".to_string()], |_| None).unwrap();
+        assert!(matches!(help, CliAction::PrintAndExit(s) if s.contains("--addr")));
+        let ver = Cli::parse_with_env(["-V".to_string()], |_| None).unwrap();
+        assert!(matches!(ver, CliAction::PrintAndExit(s) if s.contains(env!("CARGO_PKG_VERSION"))));
+
+        for bad in [
+            vec!["--unknown"],
+            vec!["positional"],
+            vec!["--addr"],
+            vec!["--timeout", "abc"],
+            vec!["--verbose=true"],
+            vec!["--allow-dangerous=1"],
+            vec!["--help"],
+        ] {
+            assert!(Cli::parse_from_slice(&bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(Cli::parse_with_env(Vec::<String>::new(), |k| {
+            (k == "MCPRUN_VERBOSE").then(|| "maybe".to_string())
+        })
+        .is_err());
+        assert!(Cli::parse_with_env(Vec::<String>::new(), |k| {
+            (k == "MCPRUN_TIMEOUT").then(|| "nope".to_string())
+        })
+        .is_err());
     }
 
     #[test]

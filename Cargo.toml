@@ -7,7 +7,6 @@ description = "Lightweight MCP Streamable HTTP server for direct host shell comm
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 bytes = "1"
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "env"] }
 libc = "0.2"
 regex-lite = "0.1"
 serde = { version = "1", features = ["derive"] }

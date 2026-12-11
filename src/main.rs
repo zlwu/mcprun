@@ -1,6 +1,5 @@
-use clap::Parser;
 use mcprun::ansi::Logger;
-use mcprun::config::{Cli, ServerConfig};
+use mcprun::config::{Cli, CliAction, ServerConfig};
 use mcprun::server::bind_and_run;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,15 +8,26 @@ use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(err) = run().await {
+    let cli = match Cli::parse_env_and_args() {
+        Ok(CliAction::Run(cli)) => cli,
+        Ok(CliAction::PrintAndExit(text)) => {
+            print!("{text}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("mcprun error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(err) = run(cli).await {
         eprintln!("mcprun error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-async fn run() -> Result<(), String> {
-    let config = ServerConfig::from_cli(Cli::parse())?;
+async fn run(cli: Cli) -> Result<(), String> {
+    let config = ServerConfig::from_cli(cli)?;
     let (shutdown_tx, _) = watch::channel(false);
     let sig_tx = shutdown_tx.clone();
     tokio::spawn(async move {
