@@ -1,15 +1,17 @@
 use crate::ansi::Logger;
 use crate::config::{
-    DEFAULT_ADDR, ServerConfig, format_mcp_endpoint_url, is_loopback_listen_addr, wait_watch_true,
+    DEFAULT_ADDR, ServerConfig, format_mcp_endpoint_url, is_loopback_listen_addr,
 };
-use crate::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, build_router};
+use crate::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, serve_connection};
 use crate::mcp::McpDispatcher;
+use crate::sync::{PollOutcome, ShutdownSignal, poll_fd_or_wake};
 use crate::task::{TaskConfig, TaskManager};
-use std::sync::{Arc, Mutex};
+use crate::time::Timestamp;
+use std::net::TcpListener;
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 /// Builds startup diagnostic lines for logging (pure function for unit testing).
 pub fn format_startup_diagnostics(
@@ -68,75 +70,63 @@ fn spawn_maintenance_loop(
     sessions: Arc<SessionStore>,
     idle_timeout: Option<Duration>,
     tick_interval: Duration,
-    shutdown_tx: watch::Sender<bool>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown: ShutdownSignal,
     logger: Logger,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(tick_interval);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = wait_watch_true(&mut shutdown_rx) => break,
-                _ = ticker.tick() => {
-                    run_maintenance_tick(
-                        &tasks,
-                        &sessions,
-                        idle_timeout,
-                        &shutdown_tx,
-                        &logger,
-                    )
-                    .await;
-                }
-            }
+    std::thread::spawn(move || {
+        while !shutdown.wait_timeout(tick_interval) {
+            run_maintenance_tick(&tasks, &sessions, idle_timeout, &shutdown, &logger);
         }
     })
 }
 
-async fn run_maintenance_tick(
+fn run_maintenance_tick(
     tasks: &TaskManager,
     sessions: &SessionStore,
     idle_timeout: Option<Duration>,
-    shutdown_tx: &watch::Sender<bool>,
+    shutdown: &ShutdownSignal,
     logger: &Logger,
 ) {
     sessions.prune(Instant::now());
-    tasks.prune(crate::time::Timestamp::now()).await;
+    tasks.prune(Timestamp::now());
     let Some(limit) = idle_timeout else {
         return;
     };
-    let health = tasks.health().await;
+    let health = tasks.health();
     if health.active_tasks == 0 && tasks.idle_duration() >= limit {
         logger.log(&format!(
             "{} {}",
             logger.yellow("!"),
             logger.yellow(&format!("idle for {limit:?}, shutting down automatically"))
         ));
-        let _ = shutdown_tx.send(true);
+        shutdown.trigger();
     }
 }
 
-/// Binds `config.listen_addr` and runs the MCP HTTP server until `shutdown_tx` fires.
-pub async fn bind_and_run(
+/// Binds `config.listen_addr` and runs the MCP HTTP server until `shutdown` triggers.
+pub fn bind_and_run(
     config: ServerConfig,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown: ShutdownSignal,
     maintenance_interval: Duration,
     logger: Logger,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(config.listen_addr)
-        .await
         .map_err(|e| format!("listen tcp {}: {e}", config.configured_addr))?;
-    run_server_with_listener(config, listener, shutdown_tx, maintenance_interval, logger).await
+    run_server_with_listener(config, listener, shutdown, maintenance_interval, logger)
 }
 
-/// Runs the MCP HTTP server on an already-bound `TcpListener` until `shutdown_tx` fires.
-pub async fn run_server_with_listener(
+/// Runs the MCP HTTP server on an already-bound `TcpListener` until `shutdown` triggers.
+pub fn run_server_with_listener(
     config: ServerConfig,
     listener: TcpListener,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown: ShutdownSignal,
     maintenance_interval: Duration,
     logger: Logger,
 ) -> Result<(), String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking listener failed: {e}"))?;
+
     let tasks = Arc::new(TaskManager::new(TaskConfig {
         shell: config.shell.clone(),
         default_timeout_sec: config.default_timeout_sec,
@@ -152,14 +142,13 @@ pub async fn run_server_with_listener(
         Arc::clone(&tasks),
         config.server_name.clone(),
     ));
-    let shutdown_rx = shutdown_tx.subscribe();
 
     let state = Arc::new(AppState {
         dispatcher,
         tasks: Arc::clone(&tasks),
         sessions: Arc::clone(&sessions),
         mcp_path: config.mcp_path.clone(),
-        shutdown_rx: shutdown_rx.clone(),
+        shutdown: shutdown.clone(),
         logger,
         verbose: config.verbose,
     });
@@ -178,49 +167,52 @@ pub async fn run_server_with_listener(
         Arc::clone(&sessions),
         config.idle_timeout,
         maintenance_interval,
-        shutdown_tx.clone(),
-        shutdown_rx.clone(),
+        shutdown.clone(),
         logger,
     );
 
-    let drain_slot: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let drain_slot_srv = Arc::clone(&drain_slot);
-    let tasks_for_shutdown = Arc::clone(&tasks);
-    let mut srv_shutdown_rx = shutdown_rx;
+    let accept_res = accept_loop(&listener, &state, &shutdown);
+    drop(listener);
 
-    // Return from with_graceful_shutdown immediately after spawning task cancellation so
-    // axum::serve stops accepting new TCP connections right away while active tasks drain.
-    let serve_res = axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(async move {
-            wait_watch_true(&mut srv_shutdown_rx).await;
-            logger.log(&format!(
-                "{} {}",
-                logger.dim("○"),
-                logger.dim("gracefully shutting down MCP HTTP server...")
-            ));
-            let handle = tokio::spawn(async move {
-                tasks_for_shutdown
-                    .cancel_all_active(Duration::from_secs(6))
-                    .await;
-            });
-            *drain_slot_srv.lock().unwrap() = Some(handle);
-        })
-        .await;
+    logger.log(&format!(
+        "{} {}",
+        logger.dim("○"),
+        logger.dim("gracefully shutting down MCP HTTP server...")
+    ));
 
-    let _ = shutdown_tx.send(true);
-    let _ = maint_handle.await;
+    shutdown.trigger();
+    let _ = maint_handle.join();
+    tasks.cancel_all_active(Duration::from_secs(6));
+    accept_res
+}
 
-    let drain_handle = drain_slot.lock().unwrap().take();
-    match drain_handle {
-        Some(h) => {
-            let _ = h.await;
-        }
-        None => {
-            tasks.cancel_all_active(Duration::from_secs(6)).await;
+fn accept_loop(
+    listener: &TcpListener,
+    state: &Arc<AppState>,
+    shutdown: &ShutdownSignal,
+) -> Result<(), String> {
+    loop {
+        match poll_fd_or_wake(listener.as_raw_fd(), shutdown.wake_fd(), -1) {
+            PollOutcome::Woken => return Ok(()),
+            PollOutcome::Ready => accept_pending_connections(listener, state),
+            PollOutcome::PeerClosed | PollOutcome::Timeout => {}
+            PollOutcome::Error(e) => return Err(format!("http server error: {e}")),
         }
     }
+}
 
-    serve_res.map_err(|e| format!("http server error: {e}"))
+fn accept_pending_connections(listener: &TcpListener, state: &Arc<AppState>) {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let st = Arc::clone(state);
+                std::thread::spawn(move || serve_connection(stream, st));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -586,11 +586,6 @@ fn read_urandom(buf: &mut [u8]) -> bool {
     f.read_exact(buf).is_ok()
 }
 
-/// Waits until a `watch::Receiver<bool>` becomes `true`, dropping the non-`Send` borrow immediately.
-pub async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&v| v).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

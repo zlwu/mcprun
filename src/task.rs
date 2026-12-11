@@ -1,21 +1,19 @@
 use crate::ansi::{
     DEFAULT_RING_CAPACITY, Logger, RingBuffer, format_duration_brief, short_preview,
 };
-use crate::config::{ShellCommand, TailLines, WaitSec, generate_id, wait_watch_true};
+use crate::config::{ShellCommand, TailLines, WaitSec, generate_id};
 use crate::json::JsonValue;
 use crate::safety::CommandFilter;
+use crate::sync::{Semaphore, SemaphorePermit};
 use crate::time::Timestamp;
 use std::collections::HashMap;
-use std::os::unix::process::ExitStatusExt;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, watch};
-use tokio::task::JoinHandle;
 
 pub const DEFAULT_LIST_LIMIT: usize = 20;
 pub const MAX_LIST_LIMIT: usize = 100;
@@ -273,15 +271,68 @@ impl TaskState {
     }
 }
 
+struct TaskNotify {
+    cancelled: bool,
+    exited: Option<std::io::Result<ExitStatus>>,
+    done: bool,
+}
+
 struct TaskEntry {
     meta: TaskMeta,
     state: Mutex<TaskState>,
     output: Arc<Mutex<RingBuffer>>,
-    cancel_tx: watch::Sender<bool>,
-    done_tx: watch::Sender<bool>,
+    notify: Arc<(Mutex<TaskNotify>, Condvar)>,
 }
 
 impl TaskEntry {
+    fn new(meta: TaskMeta) -> Self {
+        Self {
+            meta,
+            state: Mutex::new(TaskState::Queued),
+            output: Arc::new(Mutex::new(RingBuffer::new(DEFAULT_RING_CAPACITY))),
+            notify: Arc::new((
+                Mutex::new(TaskNotify {
+                    cancelled: false,
+                    exited: None,
+                    done: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.notify.0.lock().unwrap().cancelled
+    }
+
+    fn mark_cancelled(&self) {
+        let (lock, cvar) = &*self.notify;
+        lock.lock().unwrap().cancelled = true;
+        cvar.notify_all();
+    }
+
+    fn mark_done(&self) {
+        let (lock, cvar) = &*self.notify;
+        lock.lock().unwrap().done = true;
+        cvar.notify_all();
+    }
+
+    fn wait_done(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.notify;
+        let mut guard = lock.lock().unwrap();
+        while !guard.done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, res) = cvar.wait_timeout(guard, rem).unwrap();
+            guard = g;
+            if res.timed_out() {
+                break;
+            }
+        }
+        guard.done
+    }
     fn snapshot(&self) -> TaskRecord {
         let state = self.state.lock().unwrap().clone();
         match state {
@@ -357,7 +408,7 @@ pub enum TaskOutcome {
 pub struct TaskManager {
     tasks: RwLock<HashMap<String, Arc<TaskEntry>>>,
     next_seq: AtomicU64,
-    run_sem: Arc<Semaphore>,
+    run_sem: Semaphore,
     filter: CommandFilter,
     shell: ShellCommand,
     default_timeout_sec: u64,
@@ -375,7 +426,7 @@ impl TaskManager {
         Self {
             tasks: RwLock::new(HashMap::new()),
             next_seq: AtomicU64::new(0),
-            run_sem: Arc::new(Semaphore::new(config.max_concurrent.max(1))),
+            run_sem: Semaphore::new(config.max_concurrent.max(1)),
             filter: config.filter,
             shell: config.shell,
             default_timeout_sec: config.default_timeout_sec.max(1),
@@ -400,16 +451,16 @@ impl TaskManager {
         Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
-    async fn get_entry(&self, task_id: &str) -> Result<Arc<TaskEntry>, String> {
+    fn get_entry(&self, task_id: &str) -> Result<Arc<TaskEntry>, String> {
         self.tasks
             .read()
-            .await
+            .unwrap()
             .get(task_id)
             .cloned()
             .ok_or_else(|| format!("task not found: {task_id}"))
     }
 
-    pub async fn run_command(
+    pub fn run_command(
         self: &Arc<Self>,
         req: RunCommandInput,
     ) -> Result<TaskStatusResponse, String> {
@@ -430,26 +481,18 @@ impl TaskManager {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let task_id = generate_id("task");
         let cmd_owned = cmd_trimmed.to_string();
-        let (cancel_tx, _) = watch::channel(false);
-        let (done_tx, _) = watch::channel(false);
 
-        let entry = Arc::new(TaskEntry {
-            meta: TaskMeta {
-                seq,
-                task_id: task_id.clone(),
-                command: cmd_owned.clone(),
-                cwd: cwd.clone(),
-                created_at: Timestamp::now(),
-            },
-            state: Mutex::new(TaskState::Queued),
-            output: Arc::new(Mutex::new(RingBuffer::new(DEFAULT_RING_CAPACITY))),
-            cancel_tx,
-            done_tx,
-        });
+        let entry = Arc::new(TaskEntry::new(TaskMeta {
+            seq,
+            task_id: task_id.clone(),
+            command: cmd_owned.clone(),
+            cwd: cwd.clone(),
+            created_at: Timestamp::now(),
+        }));
 
         self.tasks
             .write()
-            .await
+            .unwrap()
             .insert(task_id.clone(), Arc::clone(&entry));
 
         let preview_limit = if self.verbose { 200 } else { 60 };
@@ -463,32 +506,30 @@ impl TaskManager {
         ));
 
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
-            mgr.execute_task(entry, cmd_owned, cwd, timeout_sec).await;
+        std::thread::spawn(move || {
+            mgr.execute_task(entry, cmd_owned, cwd, timeout_sec);
         });
 
         self.get_task_status(&task_id, req.wait_sec, req.tail_lines)
-            .await
     }
 
-    async fn execute_task(
+    fn execute_task(
         self: Arc<Self>,
         entry: Arc<TaskEntry>,
         command: String,
         cwd: String,
         timeout_sec: u64,
     ) {
-        struct DoneGuard(watch::Sender<bool>, Arc<TaskManager>);
+        struct DoneGuard(Arc<TaskEntry>, Arc<TaskManager>);
         impl Drop for DoneGuard {
             fn drop(&mut self) {
-                self.0.send_replace(true);
+                self.0.mark_done();
                 self.1.touch_activity();
             }
         }
-        let _guard = DoneGuard(entry.done_tx.clone(), Arc::clone(&self));
+        let _guard = DoneGuard(Arc::clone(&entry), Arc::clone(&self));
 
-        let mut cancel_rx = entry.cancel_tx.subscribe();
-        let Some(_permit) = self.acquire_slot(&entry, &mut cancel_rx).await else {
+        let Some(_permit) = self.acquire_slot(&entry) else {
             return;
         };
 
@@ -502,7 +543,7 @@ impl TaskManager {
             }
         };
 
-        let pid = child.id().unwrap_or(0);
+        let pid = child.id();
         *entry.state.lock().unwrap() = TaskState::Running {
             pid: (pid > 0).then_some(pid),
             started_at,
@@ -519,8 +560,17 @@ impl TaskManager {
                 .map(|err| spawn_pipe_drain(err, Arc::clone(&entry.output))),
         ];
 
-        let outcome = wait_child_outcome(pid, &mut child, &mut cancel_rx, timeout_sec, &entry.output).await;
-        drain_pipe_handles(pipe_handles).await;
+        let wait_notify = Arc::clone(&entry.notify);
+        let waiter_handle = std::thread::spawn(move || {
+            let res = child.wait();
+            let (lock, cvar) = &*wait_notify;
+            lock.lock().unwrap().exited = Some(res);
+            cvar.notify_all();
+        });
+
+        let outcome = wait_child_outcome(pid, &entry.notify, timeout_sec, &entry.output);
+        let _ = waiter_handle.join();
+        drain_pipe_handles(pipe_handles);
 
         let (status, exit_code, error) = classify_outcome(outcome, timeout_sec);
         let finished_at = Timestamp::now();
@@ -542,54 +592,17 @@ impl TaskManager {
         );
     }
 
-    async fn acquire_slot(
-        &self,
-        entry: &TaskEntry,
-        cancel_rx: &mut watch::Receiver<bool>,
-    ) -> Option<OwnedSemaphorePermit> {
-        if *cancel_rx.borrow() {
+    fn acquire_slot(&self, entry: &TaskEntry) -> Option<SemaphorePermit> {
+        let permit = self.run_sem.acquire_unless(|| entry.is_cancelled());
+        if permit.is_none() {
             entry.finish_before_run(
                 TaskStatus::Cancelled,
                 -1,
                 None,
                 "task cancelled while queued".to_string(),
             );
-            return None;
         }
-        let permit = tokio::select! {
-            biased;
-            _ = wait_watch_true(cancel_rx) => {
-                entry.finish_before_run(
-                    TaskStatus::Cancelled,
-                    -1,
-                    None,
-                    "task cancelled while queued".to_string(),
-                );
-                return None;
-            }
-            res = self.run_sem.clone().acquire_owned() => match res {
-                Ok(p) => p,
-                Err(_) => {
-                    entry.finish_before_run(
-                        TaskStatus::Failed,
-                        -1,
-                        None,
-                        "task semaphore closed".to_string(),
-                    );
-                    return None;
-                }
-            }
-        };
-        if *cancel_rx.borrow() {
-            entry.finish_before_run(
-                TaskStatus::Cancelled,
-                -1,
-                None,
-                "task cancelled while queued".to_string(),
-            );
-            return None;
-        }
-        Some(permit)
+        permit
     }
 
     fn spawn_shell_child(&self, command: &str, cwd: &str) -> Result<Child, String> {
@@ -599,8 +612,7 @@ impl TaskManager {
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false);
+            .stderr(Stdio::piped());
 
         // Place the shell in its own process group so cancel/timeout cleans up child trees.
         unsafe {
@@ -650,25 +662,18 @@ impl TaskManager {
         ));
     }
 
-    pub async fn get_task_status(
+    pub fn get_task_status(
         &self,
         task_id: &str,
         wait_sec: WaitSec,
         tail_lines: TailLines,
     ) -> Result<TaskStatusResponse, String> {
         self.touch_activity();
-        let entry = self.get_entry(task_id).await?;
+        let entry = self.get_entry(task_id)?;
 
         let wait_secs = wait_sec.as_secs();
         if wait_secs > 0 {
-            let mut done_rx = entry.done_tx.subscribe();
-            if !*done_rx.borrow() {
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(wait_secs),
-                    wait_watch_true(&mut done_rx),
-                )
-                .await;
-            }
+            entry.wait_done(Duration::from_secs(wait_secs));
         }
 
         let record = entry.snapshot();
@@ -681,9 +686,9 @@ impl TaskManager {
         })
     }
 
-    pub async fn cancel_task(&self, task_id: &str) -> Result<CancelResponse, String> {
+    pub fn cancel_task(&self, task_id: &str) -> Result<CancelResponse, String> {
         self.touch_activity();
-        let entry = self.get_entry(task_id).await?;
+        let entry = self.get_entry(task_id)?;
 
         let current_status = entry.state.lock().unwrap().status();
         if current_status.is_terminal() {
@@ -694,12 +699,9 @@ impl TaskManager {
             });
         }
 
-        let mut done_rx = entry.done_tx.subscribe();
-        entry.cancel_tx.send_replace(true);
-        if !*done_rx.borrow() {
-            let _ = tokio::time::timeout(Duration::from_secs(6), wait_watch_true(&mut done_rx))
-                .await;
-        }
+        entry.mark_cancelled();
+        self.run_sem.notify_all();
+        entry.wait_done(Duration::from_secs(6));
 
         let final_status = entry.state.lock().unwrap().status();
         let message = if final_status.is_terminal() && final_status != TaskStatus::Cancelled {
@@ -714,15 +716,11 @@ impl TaskManager {
         })
     }
 
-    pub async fn list_tasks(
-        &self,
-        filter: TaskStatusFilter,
-        limit: usize,
-    ) -> TaskListResponse {
+    pub fn list_tasks(&self, filter: TaskStatusFilter, limit: usize) -> TaskListResponse {
         self.touch_activity();
         let cap = limit.clamp(1, MAX_LIST_LIMIT);
 
-        let entries: Vec<Arc<TaskEntry>> = self.tasks.read().await.values().cloned().collect();
+        let entries: Vec<Arc<TaskEntry>> = self.tasks.read().unwrap().values().cloned().collect();
         let mut records: Vec<TaskRecord> = entries
             .into_iter()
             .filter_map(|entry| {
@@ -741,9 +739,9 @@ impl TaskManager {
         TaskListResponse { tasks: records }
     }
 
-    pub async fn cancel_all_active(&self, max_wait: Duration) {
+    pub fn cancel_all_active(&self, max_wait: Duration) {
         let active: Vec<Arc<TaskEntry>> = {
-            let map = self.tasks.read().await;
+            let map = self.tasks.read().unwrap();
             map.values()
                 .filter(|e| !e.state.lock().unwrap().is_terminal())
                 .cloned()
@@ -753,24 +751,22 @@ impl TaskManager {
             return;
         }
 
-        let mut receivers = Vec::with_capacity(active.len());
         for entry in &active {
-            receivers.push(entry.done_tx.subscribe());
-            entry.cancel_tx.send_replace(true);
+            entry.mark_cancelled();
         }
+        self.run_sem.notify_all();
 
-        let _ = tokio::time::timeout(max_wait, async {
-            for mut rx in receivers {
-                if !*rx.borrow() {
-                    wait_watch_true(&mut rx).await;
-                }
-            }
-        })
-        .await;
+        let deadline = Instant::now() + max_wait;
+        for entry in &active {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            entry.wait_done(rem);
+        }
     }
 
-    pub async fn prune(&self, now: Timestamp) -> usize {
-        let mut tasks = self.tasks.write().await;
+    pub fn prune(&self, now: Timestamp) -> usize {
+        let mut tasks = self.tasks.write().unwrap();
         let mut terminal_items: Vec<(String, Timestamp, u64)> = Vec::new();
         for (id, entry) in tasks.iter() {
             if let TaskState::Finished { finished_at, .. } = *entry.state.lock().unwrap() {
@@ -792,8 +788,8 @@ impl TaskManager {
         removed
     }
 
-    pub async fn health(&self) -> HealthResponse {
-        let tasks = self.tasks.read().await;
+    pub fn health(&self) -> HealthResponse {
+        let tasks = self.tasks.read().unwrap();
         let total = tasks.len();
         let active = tasks
             .values()
@@ -810,39 +806,54 @@ impl TaskManager {
     }
 }
 
-async fn wait_child_outcome(
+fn wait_child_outcome(
     pid: u32,
-    child: &mut Child,
-    cancel_rx: &mut watch::Receiver<bool>,
+    notify: &(Mutex<TaskNotify>, Condvar),
     timeout_sec: u64,
     output: &Mutex<RingBuffer>,
 ) -> TaskOutcome {
-    let timeout_sleep = tokio::time::sleep(Duration::from_secs(timeout_sec));
-    tokio::pin!(timeout_sleep);
-
-    tokio::select! {
-        res = child.wait() => TaskOutcome::Exited(res),
-        _ = wait_watch_true(cancel_rx) => {
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec);
+    let (lock, cvar) = notify;
+    let mut guard = lock.lock().unwrap();
+    loop {
+        if let Some(res) = guard.exited.take() {
+            return TaskOutcome::Exited(res);
+        }
+        if guard.cancelled {
+            drop(guard);
             let msg = format!("\n[mcprun] cancelled, sending SIGTERM to pgid {pid}\n");
             output.lock().unwrap().push(msg.as_bytes());
-            TaskOutcome::Cancelled(terminate_process_group(pid, child).await)
+            return TaskOutcome::Cancelled(terminate_process_group(pid, notify));
         }
-        _ = &mut timeout_sleep => {
-            let msg = format!("\n[mcprun] timed out after {timeout_sec}s, sending SIGTERM to pgid {pid}\n");
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            drop(guard);
+            let msg = format!(
+                "\n[mcprun] timed out after {timeout_sec}s, sending SIGTERM to pgid {pid}\n"
+            );
             output.lock().unwrap().push(msg.as_bytes());
-            TaskOutcome::TimedOut(terminate_process_group(pid, child).await)
-        }
+            return TaskOutcome::TimedOut(terminate_process_group(pid, notify));
+        };
+        let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+        guard = g;
     }
 }
 
-async fn drain_pipe_handles(handles: [Option<JoinHandle<()>>; 2]) {
-    for handle in handles.into_iter().flatten() {
-        let abort_handle = handle.abort_handle();
-        if tokio::time::timeout(Duration::from_millis(500), handle)
-            .await
-            .is_err()
-        {
-            abort_handle.abort();
+type PipeDone = Arc<(Mutex<bool>, Condvar)>;
+
+fn drain_pipe_handles(handles: [Option<PipeDone>; 2]) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    for sig in handles.into_iter().flatten() {
+        let (lock, cvar) = &*sig;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (g, res) = cvar.wait_timeout(done, rem).unwrap();
+            done = g;
+            if res.timed_out() {
+                break;
+            }
         }
     }
 }
@@ -909,38 +920,73 @@ pub fn select_prune_ids(
     to_remove
 }
 
-fn spawn_pipe_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+fn spawn_pipe_drain<R: Read + Send + 'static>(
     mut reader: R,
     output: Arc<Mutex<RingBuffer>>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
+) -> PipeDone {
+    let sig = Arc::new((Mutex::new(false), Condvar::new()));
+    let sig_clone = Arc::clone(&sig);
+    std::thread::spawn(move || {
+        struct DoneFlag(PipeDone);
+        impl Drop for DoneFlag {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _done = DoneFlag(sig_clone);
         let mut buf = [0u8; 4096];
         loop {
-            match reader.read(&mut buf).await {
+            match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     output.lock().unwrap().push(&buf[..n]);
                 }
             }
         }
-    })
+    });
+    sig
 }
 
-async fn terminate_process_group(pid: u32, child: &mut Child) -> std::io::Result<ExitStatus> {
+fn wait_exit_with_timeout(
+    notify: &(Mutex<TaskNotify>, Condvar),
+    timeout: Option<Duration>,
+) -> Option<std::io::Result<ExitStatus>> {
+    let (lock, cvar) = notify;
+    let deadline = timeout.map(|t| Instant::now() + t);
+    let mut guard = lock.lock().unwrap();
+    loop {
+        if let Some(res) = guard.exited.take() {
+            return Some(res);
+        }
+        if let Some(dl) = deadline {
+            let rem = dl.checked_duration_since(Instant::now())?;
+            let (g, _) = cvar.wait_timeout(guard, rem).unwrap();
+            guard = g;
+        } else {
+            guard = cvar.wait(guard).unwrap();
+        }
+    }
+}
+
+fn terminate_process_group(
+    pid: u32,
+    notify: &(Mutex<TaskNotify>, Condvar),
+) -> std::io::Result<ExitStatus> {
     if pid == 0 {
-        return child.wait().await;
+        return wait_exit_with_timeout(notify, None).unwrap();
     }
     let pgid = -(pid as libc::pid_t);
     unsafe {
         libc::kill(pgid, libc::SIGTERM);
     }
-    if let Ok(res) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+    if let Some(res) = wait_exit_with_timeout(notify, Some(Duration::from_secs(5))) {
         return res;
     }
     unsafe {
         libc::kill(pgid, libc::SIGKILL);
     }
-    child.wait().await
+    wait_exit_with_timeout(notify, None).unwrap()
 }
 
 /// Expands an optional raw working directory against `current_dir` and `home`.
@@ -1117,13 +1163,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_prune_ttl_and_max_tasks() {
+    #[test]
+    fn test_prune_ttl_and_max_tasks() {
         let mgr = test_manager(4, 2, Duration::from_secs(60));
         let now = Timestamp::now();
         for i in 1..=4u64 {
-            let (cancel_tx, _) = watch::channel(false);
-            let (done_tx, _) = watch::channel(true);
             let finished = if i == 1 {
                 now.sub_duration(Duration::from_secs(120))
             } else {
@@ -1146,23 +1190,29 @@ mod tests {
                     error: None,
                 }),
                 output: Arc::new(Mutex::new(RingBuffer::new(1024))),
-                cancel_tx,
-                done_tx,
+                notify: Arc::new((
+                    Mutex::new(TaskNotify {
+                        cancelled: false,
+                        exited: None,
+                        done: true,
+                    }),
+                    Condvar::new(),
+                )),
             });
-            mgr.tasks.write().await.insert(format!("task-{i}"), entry);
+            mgr.tasks.write().unwrap().insert(format!("task-{i}"), entry);
         }
 
-        let removed = mgr.prune(now).await;
+        let removed = mgr.prune(now);
         assert_eq!(removed, 2);
-        let tasks = mgr.tasks.read().await;
+        let tasks = mgr.tasks.read().unwrap();
         assert!(tasks.contains_key("task-3"));
         assert!(tasks.contains_key("task-4"));
         assert!(!tasks.contains_key("task-1"));
         assert!(!tasks.contains_key("task-2"));
     }
 
-    #[tokio::test]
-    async fn test_timeout_queued_cancel_and_cancel_all_active() {
+    #[test]
+    fn test_timeout_queued_cancel_and_cancel_all_active() {
         // 1. Timeout kills process group and marks Failed
         let mgr = test_manager(4, 50, Duration::from_secs(60));
         let res = mgr
@@ -1173,7 +1223,6 @@ mod tests {
                 timeout_sec: Some(1),
                 tail_lines: TailLines::from_opt(None),
             })
-            .await
             .unwrap();
         assert_eq!(res.record.status, TaskStatus::Failed);
         assert!(res.record.error.unwrap().contains("timed out"));
@@ -1188,10 +1237,9 @@ mod tests {
                 timeout_sec: None,
                 tail_lines: TailLines::from_opt(None),
             })
-            .await
             .unwrap();
         // Give first task a moment to acquire the single slot
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        std::thread::sleep(Duration::from_millis(60));
 
         let second = seq_mgr
             .run_command(RunCommandInput {
@@ -1201,22 +1249,20 @@ mod tests {
                 timeout_sec: None,
                 tail_lines: TailLines::from_opt(None),
             })
-            .await
             .unwrap();
         assert_eq!(second.record.status, TaskStatus::Queued);
 
-        let cancelled = seq_mgr.cancel_task(&second.record.task_id).await.unwrap();
+        let cancelled = seq_mgr.cancel_task(&second.record.task_id).unwrap();
         assert_eq!(cancelled.status, TaskStatus::Cancelled);
 
         // 3. cancel_all_active terminates remaining running task
-        seq_mgr.cancel_all_active(Duration::from_secs(4)).await;
+        seq_mgr.cancel_all_active(Duration::from_secs(4));
         let first_after = seq_mgr
             .get_task_status(
                 &first.record.task_id,
                 WaitSec::from_opt(Some(0), 0),
                 TailLines::from_opt(None),
             )
-            .await
             .unwrap();
         assert_eq!(first_after.record.status, TaskStatus::Cancelled);
         assert!(first_after.record.pid.is_some());

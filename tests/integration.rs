@@ -1,26 +1,23 @@
-use axum::Router;
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
-use http_body_util::BodyExt;
 use mcprun::ansi::Logger;
 use mcprun::config::{ServerConfig, ShellCommand};
-use mcprun::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, build_router};
+use mcprun::http::{
+    AppState, DEFAULT_SESSION_TTL, HttpRequest, HttpResponse, SessionStore, handle_http_request,
+};
 use mcprun::json::{JsonValue, parse_json};
 use mcprun::mcp::McpDispatcher;
 use mcprun::safety::CommandFilter;
 use mcprun::server::{bind_and_run, run_server_with_listener};
+use mcprun::sync::ShutdownSignal;
 use mcprun::task::{TaskConfig, TaskManager};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tower::ServiceExt;
+use std::time::{Duration, Instant};
 
 fn test_app_with_verbose(
     server_name: &str,
     verbose: bool,
-) -> (Router, Arc<TaskManager>, watch::Sender<bool>) {
+) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
     let filter = CommandFilter::new(false, &[]).unwrap();
     let tasks = Arc::new(TaskManager::new(TaskConfig {
         shell: ShellCommand {
@@ -40,54 +37,53 @@ fn test_app_with_verbose(
         Arc::clone(&tasks),
         server_name.to_string(),
     ));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let shutdown = ShutdownSignal::new().unwrap();
     let state = Arc::new(AppState {
         dispatcher,
         tasks: Arc::clone(&tasks),
         sessions,
         mcp_path: "/mcp".to_string(),
-        shutdown_rx,
+        shutdown: shutdown.clone(),
         logger: Logger::disabled(),
         verbose,
     });
-    (build_router(state), tasks, shutdown_tx)
+    (state, tasks, shutdown)
 }
 
-fn test_app(server_name: &str) -> (Router, Arc<TaskManager>, watch::Sender<bool>) {
+fn test_app(server_name: &str) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
     test_app_with_verbose(server_name, false)
 }
 
-async fn post_mcp(
-    app: &Router,
-    session_id: Option<&str>,
+fn send_req(
+    app: &AppState,
+    method: &str,
+    uri: &str,
+    headers: Vec<(&str, &str)>,
     body: &str,
-) -> (StatusCode, Option<String>, Vec<u8>) {
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/mcp")
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream");
-    if let Some(sid) = session_id {
-        builder = builder.header("Mcp-Session-Id", sid);
-    }
-    let req = builder.body(Body::from(body.to_owned())).unwrap();
-    let resp = app.clone().oneshot(req).await.unwrap();
-    let status = resp.status();
-    let sid_out = resp
-        .headers()
-        .get("Mcp-Session-Id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
-    (status, sid_out, bytes)
+) -> HttpResponse {
+    let hdrs = headers
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    handle_http_request(app, HttpRequest::new(method, uri, hdrs, body.as_bytes().to_vec()))
 }
 
-async fn post_json_str(
-    app: &Router,
-    session_id: Option<&str>,
-    body: &str,
-) -> (StatusCode, Option<String>, JsonValue) {
-    let (status, sid_out, bytes) = post_mcp(app, session_id, body).await;
+fn post_mcp(app: &AppState, session_id: Option<&str>, body: &str) -> (u16, Option<String>, Vec<u8>) {
+    let mut headers = vec![
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+    ];
+    if let Some(sid) = session_id {
+        headers.push(("Mcp-Session-Id", sid));
+    }
+    let resp = send_req(app, "POST", "/mcp", headers, body);
+    let sid_out = resp.header("Mcp-Session-Id");
+    let sid_opt = (!sid_out.is_empty()).then(|| sid_out.to_string());
+    (resp.status, sid_opt, resp.body)
+}
+
+fn post_json_str(app: &AppState, session_id: Option<&str>, body: &str) -> (u16, Option<String>, JsonValue) {
+    let (status, sid_out, bytes) = post_mcp(app, session_id, body);
     let val = if bytes.is_empty() {
         JsonValue::Null
     } else {
@@ -100,13 +96,12 @@ fn parse_tool_json(resp: &JsonValue) -> (JsonValue, bool) {
     let result = &resp["result"];
     let is_err = result["isError"].as_bool().unwrap_or(false);
     let text = result["content"][0]["text"].as_str().unwrap_or("");
-    let parsed =
-        parse_json(text.as_bytes()).unwrap_or_else(|_| JsonValue::Str(text.to_string()));
+    let parsed = parse_json(text.as_bytes()).unwrap_or_else(|_| JsonValue::Str(text.to_string()));
     (parsed, is_err)
 }
 
-#[tokio::test]
-async fn test_mcp_lifecycle_batch_and_errors() {
+#[test]
+fn test_mcp_lifecycle_batch_and_errors() {
     let (app, _tasks, _tx) = test_app_with_verbose("CustomMcprun", true);
 
     // 0. initialize notification MUST NOT create/leak a session
@@ -114,9 +109,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","method":"initialize"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    );
+    assert_eq!(status, 202);
     assert!(init_notif_sid.is_none());
     assert!(bytes.is_empty());
 
@@ -125,9 +119,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test-client","version":"1.0"}}}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    );
+    assert_eq!(status, 200);
     let sid = sid.expect("Mcp-Session-Id header missing");
     assert!(sid.starts_with("mcp-"));
     assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
@@ -139,9 +132,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         Some(&sid),
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    );
+    assert_eq!(status, 202);
     assert!(bytes.is_empty());
 
     // 3. ping
@@ -149,9 +141,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         Some(&sid),
         r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    );
+    assert_eq!(status, 200);
     assert_eq!(body["result"], JsonValue::Object(vec![]));
 
     // 4. tools/list -> exact 4 tools, readOnlyHint=true, no lock_mode
@@ -159,9 +150,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         Some(&sid),
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    );
+    assert_eq!(status, 200);
     let tools = body["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -180,9 +170,8 @@ async fn test_mcp_lifecycle_batch_and_errors() {
         &app,
         Some(&sid),
         r#"[{"jsonrpc":"2.0","method":"notifications/ping"},{"jsonrpc":"2.0","id":10,"method":"ping"},{"jsonrpc":"2.0","id":11,"method":"unknown/method"},{}]"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    );
+    assert_eq!(status, 200);
     let arr = batch_body.as_array().unwrap();
     assert_eq!(arr.len(), 3);
     assert_eq!(arr[0]["id"], 10);
@@ -191,57 +180,44 @@ async fn test_mcp_lifecycle_batch_and_errors() {
     assert_eq!(arr[2]["error"]["code"], -32600);
 
     // 6. Error codes: -32700, -32600, -32602
-    let (status, _, bytes) = post_mcp(&app, Some(&sid), "{bad json").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, bytes) = post_mcp(&app, Some(&sid), "{bad json");
+    assert_eq!(status, 400);
     let v = parse_json(&bytes).unwrap();
     assert_eq!(v["error"]["code"], -32700);
 
-    let (status, _, v) = post_json_str(&app, Some(&sid), "[]").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, v) = post_json_str(&app, Some(&sid), "[]");
+    assert_eq!(status, 400);
     assert_eq!(v["error"]["code"], -32600);
 
-    let (status, _, v) = post_json_str(&app, Some(&sid), "{}").await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, _, v) = post_json_str(&app, Some(&sid), "{}");
+    assert_eq!(status, 200);
     assert_eq!(v["error"]["code"], -32600);
 
     let (status, _, v) = post_json_str(
         &app,
         Some(&sid),
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":123}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    );
+    assert_eq!(status, 200);
     assert_eq!(v["error"]["code"], -32602);
 
     // 7. DELETE session -> 200, subsequent call -> 404, DELETE again -> 404
-    let del_req = Request::builder()
-        .method(Method::DELETE)
-        .uri("/mcp")
-        .header("Mcp-Session-Id", &sid)
-        .body(Body::empty())
-        .unwrap();
-    let del_resp = app.clone().oneshot(del_req).await.unwrap();
-    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_resp = send_req(&app, "DELETE", "/mcp", vec![("Mcp-Session-Id", &sid)], "");
+    assert_eq!(del_resp.status, 200);
 
-    let del_again = Request::builder()
-        .method(Method::DELETE)
-        .uri("/mcp")
-        .header("Mcp-Session-Id", &sid)
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(app.clone().oneshot(del_again).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let del_again = send_req(&app, "DELETE", "/mcp", vec![("Mcp-Session-Id", &sid)], "");
+    assert_eq!(del_again.status, 404);
 
     let (status, _, _) = post_json_str(
         &app,
         Some(&sid),
         r#"{"jsonrpc":"2.0","id":13,"method":"ping"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    );
+    assert_eq!(status, 404);
 }
 
-#[tokio::test]
-async fn test_run_cmd_sync_async_cancel_list_and_filter() {
+#[test]
+fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (app, _tasks, _tx) = test_app("mcprun");
 
     // 1. Fast sync command: stdout + stderr + ANSI strip + cwd + clean schema
@@ -273,7 +249,7 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         ),
     ])
     .to_json_string();
-    let (_, _, resp) = post_json_str(&app, None, &req_body).await;
+    let (_, _, resp) = post_json_str(&app, None, &req_body);
     let (out, is_err) = parse_tool_json(&resp);
     assert!(!is_err, "unexpected error: {out:?}");
     assert_eq!(out["status"], "done");
@@ -293,8 +269,7 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 0.4; echo slow-done","wait_sec":0}}}"#,
-    )
-    .await;
+    );
     let (async_out, is_err) = parse_tool_json(&resp);
     assert!(!is_err);
     let task_id = async_out["task_id"].as_str().unwrap().to_string();
@@ -322,7 +297,7 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         ),
     ])
     .to_json_string();
-    let (_, _, poll_resp) = post_json_str(&app, None, &poll_body).await;
+    let (_, _, poll_resp) = post_json_str(&app, None, &poll_body);
     let (polled, is_err) = parse_tool_json(&poll_resp);
     assert!(!is_err);
     assert_eq!(polled["status"], "done");
@@ -334,11 +309,10 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#,
-    )
-    .await;
+    );
     let (long_out, _) = parse_tool_json(&resp);
     let cancel_id = long_out["task_id"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    std::thread::sleep(Duration::from_millis(80));
 
     let cancel_body = JsonValue::object(vec![
         ("jsonrpc", JsonValue::Str("2.0".into())),
@@ -356,13 +330,13 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         ),
     ])
     .to_json_string();
-    let (_, _, cancel_resp) = post_json_str(&app, None, &cancel_body).await;
+    let (_, _, cancel_resp) = post_json_str(&app, None, &cancel_body);
     let (cancel_out, is_err) = parse_tool_json(&cancel_resp);
     assert!(!is_err);
     assert_eq!(cancel_out["status"], "cancelled");
 
     // Cancelling already-terminal task reports terminal state
-    let (_, _, cancel_again) = post_json_str(&app, None, &cancel_body).await;
+    let (_, _, cancel_again) = post_json_str(&app, None, &cancel_body);
     let (again_out, is_err) = parse_tool_json(&cancel_again);
     assert!(!is_err);
     assert_eq!(again_out["message"], "task already in terminal state");
@@ -372,8 +346,7 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tasks","arguments":{"status":"done","limit":1}}}"#,
-    )
-    .await;
+    );
     let (list_out, is_err) = parse_tool_json(&list_resp);
     assert!(!is_err);
     let listed = list_out["tasks"].as_array().unwrap();
@@ -385,15 +358,14 @@ async fn test_run_cmd_sync_async_cancel_list_and_filter() {
         &app,
         None,
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"rm -rf /"}}}"#,
-    )
-    .await;
+    );
     let (danger_out, is_err) = parse_tool_json(&danger_resp);
     assert!(is_err);
     assert!(danger_out.as_str().unwrap().contains("blocked"));
 }
 
-#[tokio::test]
-async fn test_ring_buffer_truncation_via_run_cmd() {
+#[test]
+fn test_ring_buffer_truncation_via_run_cmd() {
     let (app, _tasks, _tx) = test_app("mcprun");
     // Emit >300 KiB so the 256 KiB ring buffer truncates older lines.
     let body = JsonValue::object(vec![
@@ -422,7 +394,7 @@ async fn test_ring_buffer_truncation_via_run_cmd() {
         ),
     ])
     .to_json_string();
-    let (_, _, resp) = post_json_str(&app, None, &body).await;
+    let (_, _, resp) = post_json_str(&app, None, &body);
     let (out, is_err) = parse_tool_json(&resp);
     assert!(!is_err, "err={out:?}");
     assert_eq!(out["status"], "done");
@@ -433,102 +405,125 @@ async fn test_ring_buffer_truncation_via_run_cmd() {
     assert!(lines[4].starts_with("line-06000-"), "last line={}", lines[4]);
 }
 
-#[tokio::test]
-async fn test_http_options_405_health_and_sse_over_tcp() {
-    let (app, _tasks, shutdown_tx) = test_app("mcprun");
+#[test]
+fn test_http_options_405_health_and_sse_over_tcp() {
+    let (app, _tasks, _tx) = test_app("mcprun");
 
     // OPTIONS -> 204
-    let opt_req = Request::builder()
-        .method(Method::OPTIONS)
-        .uri("/mcp")
-        .body(Body::empty())
-        .unwrap();
-    let opt_resp = app.clone().oneshot(opt_req).await.unwrap();
-    assert_eq!(opt_resp.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        opt_resp.headers().get("Allow").unwrap().to_str().unwrap(),
-        "GET, POST, DELETE, OPTIONS"
-    );
+    let opt_resp = send_req(&app, "OPTIONS", "/mcp", vec![], "");
+    assert_eq!(opt_resp.status, 204);
+    assert_eq!(opt_resp.header("Allow"), "GET, POST, DELETE, OPTIONS");
 
     // PUT -> 405 Method Not Allowed
-    let put_req = Request::builder()
-        .method(Method::PUT)
-        .uri("/mcp")
-        .body(Body::empty())
-        .unwrap();
-    let put_resp = app.clone().oneshot(put_req).await.unwrap();
-    assert_eq!(put_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(
-        put_resp.headers().get("Allow").unwrap().to_str().unwrap(),
-        "GET, POST, DELETE, OPTIONS"
-    );
+    let put_resp = send_req(&app, "PUT", "/mcp", vec![], "");
+    assert_eq!(put_resp.status, 405);
+    assert_eq!(put_resp.header("Allow"), "GET, POST, DELETE, OPTIONS");
 
     // GET /health -> 200
-    let health_req = Request::builder()
-        .method(Method::GET)
-        .uri("/health")
-        .body(Body::empty())
-        .unwrap();
-    let health_resp = app.clone().oneshot(health_req).await.unwrap();
-    assert_eq!(health_resp.status(), StatusCode::OK);
-    let hbytes = health_resp.into_body().collect().await.unwrap().to_bytes();
-    let hval = parse_json(&hbytes).unwrap();
+    let health_resp = send_req(&app, "GET", "/health", vec![], "");
+    assert_eq!(health_resp.status, 200);
+    let hval = parse_json(&health_resp.body).unwrap();
     assert_eq!(hval["status"], "ok");
 
+    // GET /unknown -> 404
+    assert_eq!(send_req(&app, "GET", "/unknown", vec![], "").status, 404);
+
     // GET /mcp with Accept: application/json -> 406
-    let bad_get = Request::builder()
-        .method(Method::GET)
-        .uri("/mcp")
-        .header("Accept", "application/json")
-        .body(Body::empty())
-        .unwrap();
-    let bad_resp = app.clone().oneshot(bad_get).await.unwrap();
-    assert_eq!(bad_resp.status(), StatusCode::NOT_ACCEPTABLE);
+    let bad_resp = send_req(&app, "GET", "/mcp", vec![("Accept", "application/json")], "");
+    assert_eq!(bad_resp.status, 406);
 
     // GET /mcp with unknown Mcp-Session-Id -> 404
-    let unknown_sse = Request::builder()
-        .method(Method::GET)
-        .uri("/mcp")
-        .header("Accept", "text/event-stream")
-        .header("Mcp-Session-Id", "mcp-does-not-exist")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        app.clone().oneshot(unknown_sse).await.unwrap().status(),
-        StatusCode::NOT_FOUND
+    let unknown_sse = send_req(
+        &app,
+        "GET",
+        "/mcp",
+        vec![
+            ("Accept", "text/event-stream"),
+            ("Mcp-Session-Id", "mcp-does-not-exist"),
+        ],
+        "",
     );
+    assert_eq!(unknown_sse.status, 404);
 
-    // Real TCP SSE stream check
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Real TCP server: keep-alive + chunked POST + SSE stream
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let mut srv_rx = shutdown_tx.subscribe();
-    let srv_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = srv_rx.wait_for(|&s| s).await;
-            })
-            .await;
+    let cfg = ServerConfig {
+        configured_addr: addr.to_string(),
+        listen_addr: addr,
+        mcp_path: "/mcp".into(),
+        server_name: "mcprun".into(),
+        shell: ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        },
+        default_timeout_sec: 10,
+        max_concurrent: 2,
+        max_tasks: 20,
+        task_ttl: Duration::from_secs(60),
+        idle_timeout: None,
+        filter: CommandFilter::new(false, &[]).unwrap(),
+        verbose: true,
+    };
+    let shutdown = ShutdownSignal::new().unwrap();
+    let srv_shutdown = shutdown.clone();
+    let srv_handle = std::thread::spawn(move || {
+        run_server_with_listener(
+            cfg,
+            listener,
+            srv_shutdown,
+            Duration::from_secs(30),
+            Logger::disabled(),
+        )
     });
 
-    let mut stream = TcpStream::connect(addr).await.unwrap();
+    // Keep-alive health + chunked ping on one TCP connection
+    let mut keep_stream = TcpStream::connect(addr).unwrap();
+    keep_stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    keep_stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    let n = keep_stream.read(&mut buf).unwrap();
+    let first_resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(first_resp.contains("200 OK") && first_resp.contains("\"status\":\"ok\""), "{first_resp}");
+
+    let chunk_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let chunk_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunk_body.len(),
+        chunk_body
+    );
+    keep_stream.write_all(chunk_req.as_bytes()).unwrap();
+    let mut second_buf = Vec::new();
+    keep_stream.read_to_end(&mut second_buf).unwrap();
+    let second_resp = String::from_utf8_lossy(&second_buf);
+    assert!(second_resp.contains("200 OK") && second_resp.contains("\"result\":{}"), "{second_resp}");
+
+    // Real TCP SSE stream check
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
     stream
         .write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")
-        .await
         .unwrap();
 
-    let mut buf = [0u8; 1024];
     let mut collected = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await {
-            Ok(Ok(0)) | Err(_) => break,
-            Ok(Ok(n)) => {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
                 collected.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if collected.contains(": connected\n\n") {
                     break;
                 }
             }
-            Ok(Err(e)) => panic!("read sse error: {e}"),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("read sse error: {e}"),
         }
     }
     assert!(
@@ -537,14 +532,14 @@ async fn test_http_options_405_health_and_sse_over_tcp() {
     );
 
     drop(stream);
-    let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(3), srv_handle).await;
+    shutdown.trigger();
+    assert!(srv_handle.join().unwrap().is_ok());
 }
 
-#[tokio::test]
-async fn test_server_graceful_shutdown_and_idle_timeout() {
+#[test]
+fn test_server_graceful_shutdown_and_idle_timeout() {
     // 1. Idle auto-shutdown
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let listen_addr = listener.local_addr().unwrap();
     let cfg = ServerConfig {
         configured_addr: listen_addr.to_string(),
@@ -563,23 +558,18 @@ async fn test_server_graceful_shutdown_and_idle_timeout() {
         filter: CommandFilter::new(false, &[]).unwrap(),
         verbose: false,
     };
-    let (shutdown_tx, _) = watch::channel(false);
-    let res = tokio::time::timeout(
-        Duration::from_secs(3),
-        run_server_with_listener(
-            cfg,
-            listener,
-            shutdown_tx,
-            Duration::from_millis(20),
-            Logger::disabled(),
-        ),
-    )
-    .await
-    .expect("idle server did not shut down in time");
+    let shutdown = ShutdownSignal::new().unwrap();
+    let res = run_server_with_listener(
+        cfg,
+        listener,
+        shutdown,
+        Duration::from_millis(20),
+        Logger::disabled(),
+    );
     assert!(res.is_ok());
 
     // 2. Graceful shutdown cancels active command and stops accepting promptly
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let listen_addr = listener.local_addr().unwrap();
     let cfg = ServerConfig {
         configured_addr: listen_addr.to_string(),
@@ -598,43 +588,39 @@ async fn test_server_graceful_shutdown_and_idle_timeout() {
         filter: CommandFilter::new(false, &[]).unwrap(),
         verbose: false,
     };
-    let (shutdown_tx, _) = watch::channel(false);
-    let srv_tx = shutdown_tx.clone();
-    let srv_handle = tokio::spawn(async move {
+    let shutdown = ShutdownSignal::new().unwrap();
+    let srv_shutdown = shutdown.clone();
+    let srv_handle = std::thread::spawn(move || {
         run_server_with_listener(
             cfg,
             listener,
-            srv_tx,
+            srv_shutdown,
             Duration::from_secs(30),
             Logger::disabled(),
         )
-        .await
     });
 
     // Launch a long-running task via raw HTTP POST
-    let mut stream = TcpStream::connect(listen_addr).await.unwrap();
+    let mut stream = TcpStream::connect(listen_addr).unwrap();
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#;
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
-    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.write_all(req.as_bytes()).unwrap();
     let mut resp_buf = Vec::new();
-    stream.read_to_end(&mut resp_buf).await.unwrap();
+    stream.read_to_end(&mut resp_buf).unwrap();
     let resp_str = String::from_utf8_lossy(&resp_buf);
     assert!(resp_str.contains("200 OK") && resp_str.contains("task-"), "{resp_str}");
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let _ = shutdown_tx.send(true);
-    let srv_res = tokio::time::timeout(Duration::from_secs(3), srv_handle)
-        .await
-        .expect("server did not exit promptly on shutdown")
-        .unwrap();
+    std::thread::sleep(Duration::from_millis(60));
+    shutdown.trigger();
+    let srv_res = srv_handle.join().unwrap();
     assert!(srv_res.is_ok());
 
     // 3. bind_and_run succeeds with ephemeral port and fails when port is already bound
-    let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let occ_addr = occupied.local_addr().unwrap();
     let err_cfg = ServerConfig {
         configured_addr: occ_addr.to_string(),
@@ -653,10 +639,13 @@ async fn test_server_graceful_shutdown_and_idle_timeout() {
         filter: CommandFilter::new(false, &[]).unwrap(),
         verbose: false,
     };
-    let (err_tx, _) = watch::channel(false);
-    let bind_err = bind_and_run(err_cfg, err_tx, Duration::from_secs(30), Logger::disabled())
-        .await
-        .unwrap_err();
+    let bind_err = bind_and_run(
+        err_cfg,
+        ShutdownSignal::new().unwrap(),
+        Duration::from_secs(30),
+        Logger::disabled(),
+    )
+    .unwrap_err();
     assert!(bind_err.contains("listen tcp"));
     drop(occupied);
 
@@ -678,12 +667,11 @@ async fn test_server_graceful_shutdown_and_idle_timeout() {
         filter: CommandFilter::new(false, &[]).unwrap(),
         verbose: false,
     };
-    let (ok_tx, _) = watch::channel(false);
-    let ok_res = tokio::time::timeout(
-        Duration::from_secs(3),
-        bind_and_run(ok_cfg, ok_tx, Duration::from_millis(20), Logger::disabled()),
-    )
-    .await
-    .unwrap();
+    let ok_res = bind_and_run(
+        ok_cfg,
+        ShutdownSignal::new().unwrap(),
+        Duration::from_millis(20),
+        Logger::disabled(),
+    );
     assert!(ok_res.is_ok());
 }

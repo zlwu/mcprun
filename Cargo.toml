@@ -5,16 +5,9 @@ edition = "2024"
 description = "Lightweight MCP Streamable HTTP server for direct host shell command execution"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-bytes = "1"
+httparse = "1"
 libc = "0.2"
 regex-lite = "0.1"
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "process", "io-util", "sync", "time", "signal"] }
-tokio-stream = { version = "0.1", default-features = false }
-
-[dev-dependencies]
-http-body-util = "0.1"
-tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [profile.release]
 opt-level = "z"

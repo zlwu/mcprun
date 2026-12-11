@@ -1,29 +1,24 @@
 use crate::ansi::{Logger, format_duration_brief};
-use crate::config::{generate_id, wait_watch_true};
+use crate::config::generate_id;
 use crate::json::{JsonValue, parse_json};
 use crate::mcp::{
     JsonRpcMessage, McpDispatcher, is_notification, rpc_error, validate_rpc_request,
 };
+use crate::sync::{PollOutcome, ShutdownSignal, is_tcp_peer_closed, poll_fd_or_wake};
 use crate::task::TaskManager;
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
-use axum::http::header::{ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderValue};
-use axum::http::{Method, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get};
-use bytes::Bytes;
 use std::collections::HashMap;
-use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
-use tokio_stream::wrappers::ReceiverStream;
 
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_POST_BODY_BYTES: usize = 10 * 1024 * 1024;
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
+const ALLOW_METHODS: &str = "GET, POST, DELETE, OPTIONS";
 
 #[derive(Debug, Clone)]
 struct McpSession {
@@ -83,73 +78,148 @@ pub struct AppState {
     pub tasks: Arc<TaskManager>,
     pub sessions: Arc<SessionStore>,
     pub mcp_path: String,
-    pub shutdown_rx: watch::Receiver<bool>,
+    pub shutdown: ShutdownSignal,
     pub logger: Logger,
     pub verbose: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub uri: String,
+    pub path: String,
+    pub version: u8,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    pub fn new(method: &str, uri: &str, headers: Vec<(String, String)>, body: Vec<u8>) -> Self {
+        let path = uri.split('?').next().unwrap_or(uri).to_string();
+        Self {
+            method: method.to_string(),
+            uri: uri.to_string(),
+            path,
+            version: 1,
+            headers,
+            body,
+        }
+    }
+
+    pub fn header(&self, key: &str) -> &str {
+        header_lookup(&self.headers, key)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: &'static str,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn empty(status: u16, reason: &'static str) -> Self {
+        Self {
+            status,
+            reason,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    pub fn json(status: u16, reason: &'static str, payload: &JsonValue) -> Self {
+        Self {
+            status,
+            reason,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: payload.to_json_string().into_bytes(),
+        }
+    }
+
+    pub fn with_header(mut self, key: &str, val: impl Into<String>) -> Self {
+        self.headers.push((key.to_string(), val.into()));
+        self
+    }
+
+    pub fn header(&self, key: &str) -> &str {
+        header_lookup(&self.headers, key)
+    }
+}
+
+fn header_lookup<'a>(headers: &'a [(String, String)], key: &str) -> &'a str {
+    headers
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.trim())
+        .unwrap_or("")
 }
 
 fn error_json(msg: &str) -> JsonValue {
     JsonValue::object(vec![("error", JsonValue::Str(msg.to_string()))])
 }
 
-pub fn build_router(state: Arc<AppState>) -> Router {
-    let mcp_path = state.mcp_path.as_str();
-    let mut router = Router::new().route(mcp_path, any(handle_mcp));
-    if mcp_path != "/health" {
-        router = router.route("/health", get(handle_health));
+pub fn handle_http_request(state: &AppState, req: HttpRequest) -> HttpResponse {
+    if !state.verbose {
+        return route_request(state, req);
     }
-    router
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            verbose_logging_middleware,
-        ))
-        .with_state(state)
+    let start = Instant::now();
+    let method = req.method.clone();
+    let uri = req.uri.clone();
+    log_verbose_request(state, &method, &uri, &req.headers);
+    let resp = route_request(state, req);
+    log_verbose_response(state, &method, &uri, &resp, start.elapsed());
+    resp
 }
 
-async fn verbose_logging_middleware(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
-    if !state.verbose {
-        return next.run(req).await;
-    }
-
-    let start = Instant::now();
-    let method = req.method().clone();
-    let uri = req.uri().to_string();
-    let req_headers = format_safe_request_headers(req.headers());
+fn log_verbose_request(state: &AppState, method: &str, uri: &str, headers: &[(String, String)]) {
+    let req_headers = format_safe_request_headers(headers);
     state.logger.log(&format!(
         "{}  {}  {}",
         state.logger.cyan("→ HTTP  "),
         state.logger.bold(&format!("{method} {uri}")),
         state.logger.dim(&req_headers)
     ));
+}
 
-    let resp = next.run(req).await;
-
-    let mut resp_parts = vec![format!("status={}", resp.status().as_u16())];
-    let sid = header_str(resp.headers(), MCP_SESSION_HEADER);
+fn log_verbose_response(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    resp: &HttpResponse,
+    elapsed: Duration,
+) {
+    let mut parts = vec![format!("status={}", resp.status)];
+    let sid = resp.header(MCP_SESSION_HEADER);
     if !sid.is_empty() {
-        resp_parts.push(format!("session={sid}"));
+        parts.push(format!("session={sid}"));
     }
-    let ct = header_str(resp.headers(), CONTENT_TYPE.as_str());
+    let ct = resp.header("Content-Type");
     if !ct.is_empty() {
-        resp_parts.push(format!("ct={ct:?}"));
+        parts.push(format!("ct={ct:?}"));
     }
-    resp_parts.push(format_duration_brief(start.elapsed()));
-
+    parts.push(format_duration_brief(elapsed));
     state.logger.log(&format!(
         "{}  {}  {}",
         state.logger.dim("← HTTP  "),
         state.logger.dim(&format!("{method} {uri}")),
-        state.logger.dim(&resp_parts.join(" · "))
+        state.logger.dim(&parts.join(" · "))
     ));
-
-    resp
 }
 
-pub fn format_safe_request_headers(headers: &HeaderMap) -> String {
+fn route_request(state: &AppState, req: HttpRequest) -> HttpResponse {
+    if req.path == state.mcp_path {
+        return handle_mcp(state, req);
+    }
+    if req.path == "/health" && req.method == "GET" {
+        return HttpResponse::json(200, "OK", &state.tasks.health().to_json());
+    }
+    HttpResponse::json(404, "Not Found", &error_json("not found"))
+}
+
+pub fn format_safe_request_headers(headers: &[(String, String)]) -> String {
     let keys = [
         "Accept",
         "Content-Type",
@@ -160,7 +230,7 @@ pub fn format_safe_request_headers(headers: &HeaderMap) -> String {
     let parts: Vec<String> = keys
         .iter()
         .filter_map(|&key| {
-            let val = header_str(headers, key);
+            let val = header_lookup(headers, key);
             (!val.is_empty()).then(|| format!("{key}={val:?}"))
         })
         .collect();
@@ -171,41 +241,40 @@ pub fn format_safe_request_headers(headers: &HeaderMap) -> String {
     }
 }
 
-async fn handle_health(State(state): State<Arc<AppState>>) -> Response {
-    json_response(StatusCode::OK, &state.tasks.health().await.to_json())
-}
-
-async fn handle_mcp(State(state): State<Arc<AppState>>, req: Request) -> Response {
+fn handle_mcp(state: &AppState, req: HttpRequest) -> HttpResponse {
     state.tasks.touch_activity();
 
-    match *req.method() {
-        Method::OPTIONS => (
-            StatusCode::NO_CONTENT,
-            [(ALLOW, "GET, POST, DELETE, OPTIONS")],
-        )
-            .into_response(),
-        Method::POST => handle_mcp_post(&state, req).await,
-        Method::GET => handle_mcp_get_sse(&state, req.headers()),
-        Method::DELETE => handle_mcp_delete(&state, req.headers()),
-        _ => {
-            let mut resp = json_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                &error_json("method not allowed"),
-            );
-            resp.headers_mut()
-                .insert(ALLOW, HeaderValue::from_static("GET, POST, DELETE, OPTIONS"));
-            resp
-        }
+    match req.method.as_str() {
+        "OPTIONS" => HttpResponse::empty(204, "No Content").with_header("Allow", ALLOW_METHODS),
+        "POST" => handle_mcp_post(state, req),
+        "GET" => match validate_sse_request(state, &req) {
+            Ok(sid) => {
+                let mut resp = HttpResponse::empty(200, "OK")
+                    .with_header("Content-Type", "text/event-stream")
+                    .with_header("Cache-Control", "no-cache")
+                    .with_header("Connection", "keep-alive");
+                if !sid.is_empty() {
+                    resp = resp.with_header(MCP_SESSION_HEADER, sid);
+                }
+                resp.body = b": connected\n\n".to_vec();
+                resp
+            }
+            Err(resp) => resp,
+        },
+        "DELETE" => handle_mcp_delete(state, &req.headers),
+        _ => HttpResponse::json(405, "Method Not Allowed", &error_json("method not allowed"))
+            .with_header("Allow", ALLOW_METHODS),
     }
 }
 
-fn handle_mcp_delete(state: &AppState, headers: &HeaderMap) -> Response {
-    let sid = header_str(headers, MCP_SESSION_HEADER);
+fn handle_mcp_delete(state: &AppState, headers: &[(String, String)]) -> HttpResponse {
+    let sid = header_lookup(headers, MCP_SESSION_HEADER);
     if sid.is_empty() || !state.sessions.delete(sid) {
-        return json_response(StatusCode::NOT_FOUND, &error_json("session not found"));
+        return HttpResponse::json(404, "Not Found", &error_json("session not found"));
     }
-    json_response(
-        StatusCode::OK,
+    HttpResponse::json(
+        200,
+        "OK",
         &JsonValue::object(vec![(
             "status",
             JsonValue::Str("session_terminated".to_string()),
@@ -242,10 +311,10 @@ pub fn parse_rpc_payload(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), Json
 
 fn resolve_post_session(
     sessions: &SessionStore,
-    headers: &HeaderMap,
+    headers: &[(String, String)],
     has_init: bool,
 ) -> Result<String, &'static str> {
-    let req_sid = header_str(headers, MCP_SESSION_HEADER);
+    let req_sid = header_lookup(headers, MCP_SESSION_HEADER);
     if !req_sid.is_empty() && !has_init && !sessions.touch(req_sid) {
         return Err("unknown or terminated Mcp-Session-Id");
     }
@@ -256,7 +325,7 @@ fn resolve_post_session(
     }
 }
 
-async fn dispatch_rpc_messages(
+fn dispatch_rpc_messages(
     state: &AppState,
     messages: Vec<JsonRpcMessage>,
     session_id: &str,
@@ -276,7 +345,7 @@ async fn dispatch_rpc_messages(
         if is_notification(&msg) {
             continue;
         }
-        let resp = state.dispatcher.handle_request(msg).await;
+        let resp = state.dispatcher.handle_request(msg);
         if state.verbose
             && method_name == "initialize"
             && let Some(res) = resp.get("result")
@@ -304,38 +373,25 @@ async fn dispatch_rpc_messages(
     responses
 }
 
-fn build_post_response(responses: Vec<JsonValue>, is_batch: bool, session_id: &str) -> Response {
+fn build_post_response(responses: Vec<JsonValue>, is_batch: bool, session_id: &str) -> HttpResponse {
     let mut http_resp = if responses.is_empty() {
-        StatusCode::ACCEPTED.into_response()
+        HttpResponse::empty(202, "Accepted")
     } else if is_batch {
-        json_response(StatusCode::OK, &JsonValue::Array(responses))
+        HttpResponse::json(200, "OK", &JsonValue::Array(responses))
     } else {
-        json_response(StatusCode::OK, &responses[0])
+        HttpResponse::json(200, "OK", &responses[0])
     };
 
-    if !session_id.is_empty()
-        && let Ok(val) = HeaderValue::from_str(session_id)
-    {
-        http_resp.headers_mut().insert(MCP_SESSION_HEADER, val);
+    if !session_id.is_empty() {
+        http_resp = http_resp.with_header(MCP_SESSION_HEADER, session_id);
     }
     http_resp
 }
 
-async fn handle_mcp_post(state: &Arc<AppState>, req: Request) -> Response {
-    let headers = req.headers().clone();
-    let raw = match to_bytes(req.into_body(), MAX_POST_BODY_BYTES).await {
-        Ok(b) => b,
-        Err(e) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &rpc_error(None, -32700, format!("read body error: {e}")),
-            );
-        }
-    };
-
-    let (messages, is_batch) = match parse_rpc_payload(&raw) {
+fn handle_mcp_post(state: &AppState, req: HttpRequest) -> HttpResponse {
+    let (messages, is_batch) = match parse_rpc_payload(&req.body) {
         Ok(parsed) => parsed,
-        Err(err_val) => return json_response(StatusCode::BAD_REQUEST, &err_val),
+        Err(err_val) => return HttpResponse::json(400, "Bad Request", &err_val),
     };
 
     let has_initialize = messages.iter().any(|m| {
@@ -344,12 +400,12 @@ async fn handle_mcp_post(state: &Arc<AppState>, req: Request) -> Response {
             && m.method.as_deref() == Some("initialize")
     });
 
-    let resp_session_id = match resolve_post_session(&state.sessions, &headers, has_initialize) {
+    let resp_session_id = match resolve_post_session(&state.sessions, &req.headers, has_initialize) {
         Ok(sid) => sid,
-        Err(msg) => return json_response(StatusCode::NOT_FOUND, &error_json(msg)),
+        Err(msg) => return HttpResponse::json(404, "Not Found", &error_json(msg)),
     };
 
-    let responses = dispatch_rpc_messages(state, messages, &resp_session_id).await;
+    let responses = dispatch_rpc_messages(state, messages, &resp_session_id);
     build_post_response(responses, is_batch, &resp_session_id)
 }
 
@@ -361,75 +417,23 @@ fn accepts_event_stream(accept: &str) -> bool {
         || lower.contains("text/*")
 }
 
-fn handle_mcp_get_sse(state: &Arc<AppState>, headers: &HeaderMap) -> Response {
-    if !accepts_event_stream(header_str(headers, "Accept")) {
-        return json_response(
-            StatusCode::NOT_ACCEPTABLE,
+fn validate_sse_request(state: &AppState, req: &HttpRequest) -> Result<String, HttpResponse> {
+    if !accepts_event_stream(req.header("Accept")) {
+        return Err(HttpResponse::json(
+            406,
+            "Not Acceptable",
             &error_json("client must accept text/event-stream"),
-        );
+        ));
     }
-
-    let req_session_id = header_str(headers, MCP_SESSION_HEADER).to_string();
+    let req_session_id = req.header(MCP_SESSION_HEADER).to_string();
     if !req_session_id.is_empty() && !state.sessions.touch(&req_session_id) {
-        return json_response(
-            StatusCode::NOT_FOUND,
+        return Err(HttpResponse::json(
+            404,
+            "Not Found",
             &error_json("unknown or terminated Mcp-Session-Id"),
-        );
+        ));
     }
-
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
-    let sessions = Arc::clone(&state.sessions);
-    let mut shutdown_rx = state.shutdown_rx.clone();
-    let sid_clone = req_session_id.clone();
-
-    tokio::spawn(async move {
-        if tx
-            .send(Ok(Bytes::from_static(b": connected\n\n")))
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut ticker = tokio::time::interval(Duration::from_secs(25));
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = wait_watch_true(&mut shutdown_rx) => break,
-                _ = ticker.tick() => {
-                    if !sid_clone.is_empty() && !sessions.touch(&sid_clone) {
-                        break;
-                    }
-                    if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    let stream = ReceiverStream::new(rx);
-    let mut resp = Response::new(Body::from_stream(stream));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp.headers_mut()
-        .insert(CONNECTION, HeaderValue::from_static("keep-alive"));
-    if !req_session_id.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&req_session_id)
-    {
-        resp.headers_mut().insert(MCP_SESSION_HEADER, val);
-    }
-    resp
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, key: &str) -> &'a str {
-    headers
-        .get(key)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .unwrap_or("")
+    Ok(req_session_id)
 }
 
 fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
@@ -444,17 +448,367 @@ fn trim_ascii_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[start..end]
 }
 
-fn json_response(status: StatusCode, payload: &JsonValue) -> Response {
-    let mut resp = Response::new(Body::from(payload.to_json_string()));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
+#[derive(Debug)]
+pub enum HttpReadError {
+    HeadTooLarge,
+    BodyTooLarge,
+    BadRequest(String),
+    Io(std::io::Error),
+}
+
+struct ParsedHead {
+    method: String,
+    uri: String,
+    path: String,
+    version: u8,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+    chunked: bool,
+    expect_100: bool,
+    keep_alive: bool,
+}
+
+fn read_http_head(reader: &mut impl BufRead, max_head: usize) -> Result<Option<Vec<u8>>, HttpReadError> {
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        let prev = buf.len();
+        let n = reader.read_until(b'\n', &mut buf).map_err(HttpReadError::Io)?;
+        if n == 0 {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Err(HttpReadError::BadRequest("unexpected EOF in headers".to_string()))
+            };
+        }
+        if buf.len() > max_head {
+            return Err(HttpReadError::HeadTooLarge);
+        }
+        let line = &buf[prev..];
+        if line == b"\r\n" || line == b"\n" {
+            return Ok(Some(buf));
+        }
+    }
+}
+
+fn parse_http_head(raw: &[u8]) -> Result<ParsedHead, HttpReadError> {
+    let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+    let mut parsed = httparse::Request::new(&mut headers_buf);
+    match parsed.parse(raw) {
+        Ok(httparse::Status::Complete(_)) => {}
+        Ok(httparse::Status::Partial) => {
+            return Err(HttpReadError::BadRequest("incomplete HTTP request".to_string()));
+        }
+        Err(e) => {
+            return Err(HttpReadError::BadRequest(format!("malformed HTTP request: {e}")));
+        }
+    }
+    let method = parsed.method.unwrap_or("").to_string();
+    let uri = parsed.path.unwrap_or("/").to_string();
+    let path = uri.split('?').next().unwrap_or(&uri).to_string();
+    let version = parsed.version.unwrap_or(1);
+
+    let mut headers = Vec::with_capacity(parsed.headers.len());
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut expect_100 = false;
+    let mut conn_hdr = None;
+
+    for h in parsed.headers.iter() {
+        let val = std::str::from_utf8(h.value)
+            .map_err(|_| HttpReadError::BadRequest("non-UTF8 header value".to_string()))?
+            .trim()
+            .to_string();
+        if h.name.eq_ignore_ascii_case("Content-Length") {
+            let len = val
+                .parse::<usize>()
+                .map_err(|_| HttpReadError::BadRequest("invalid Content-Length".to_string()))?;
+            if len > MAX_POST_BODY_BYTES {
+                return Err(HttpReadError::BodyTooLarge);
+            }
+            content_length = Some(len);
+        } else if h.name.eq_ignore_ascii_case("Transfer-Encoding") {
+            if val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("Expect") {
+            if val.eq_ignore_ascii_case("100-continue") {
+                expect_100 = true;
+            }
+        } else if h.name.eq_ignore_ascii_case("Connection") {
+            conn_hdr = Some(val.to_ascii_lowercase());
+        }
+        headers.push((h.name.to_string(), val));
+    }
+
+    let keep_alive = match conn_hdr.as_deref() {
+        Some(v) if v.contains("close") => false,
+        Some(v) if v.contains("keep-alive") => true,
+        _ => version >= 1,
+    };
+
+    Ok(ParsedHead {
+        method,
+        uri,
+        path,
+        version,
+        headers,
+        content_length,
+        chunked,
+        expect_100,
+        keep_alive,
+    })
+}
+
+fn read_chunked_body(reader: &mut impl BufRead, max_bytes: usize) -> Result<Vec<u8>, HttpReadError> {
+    let mut body = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(HttpReadError::Io)?;
+        if n == 0 {
+            return Err(HttpReadError::BadRequest("unexpected EOF in chunked body".to_string()));
+        }
+        let hex_part = line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| HttpReadError::BadRequest("invalid chunk size".to_string()))?;
+        if chunk_len == 0 {
+            drain_chunk_trailers(reader)?;
+            return Ok(body);
+        }
+        let new_len = body
+            .len()
+            .checked_add(chunk_len)
+            .filter(|&total| total <= max_bytes)
+            .ok_or(HttpReadError::BodyTooLarge)?;
+        let old_len = body.len();
+        body.resize(new_len, 0);
+        reader.read_exact(&mut body[old_len..]).map_err(HttpReadError::Io)?;
+        line.clear();
+        reader.read_line(&mut line).map_err(HttpReadError::Io)?;
+    }
+}
+
+fn drain_chunk_trailers(reader: &mut impl BufRead) -> Result<(), HttpReadError> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(HttpReadError::Io)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            return Ok(());
+        }
+    }
+}
+
+pub fn read_http_request(
+    reader: &mut impl BufRead,
+    on_expect_100: &mut dyn FnMut(),
+) -> Result<Option<(HttpRequest, bool)>, HttpReadError> {
+    let Some(raw_head) = read_http_head(reader, MAX_HEAD_BYTES)? else {
+        return Ok(None);
+    };
+    let head = parse_http_head(&raw_head)?;
+    if head.expect_100 {
+        on_expect_100();
+    }
+    let body = if head.chunked {
+        read_chunked_body(reader, MAX_POST_BODY_BYTES)?
+    } else if let Some(len) = head.content_length {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(HttpReadError::Io)?;
+        buf
+    } else {
+        Vec::new()
+    };
+
+    Ok(Some((
+        HttpRequest {
+            method: head.method,
+            uri: head.uri,
+            path: head.path,
+            version: head.version,
+            headers: head.headers,
+            body,
+        },
+        head.keep_alive,
+    )))
+}
+
+pub fn write_http_response(
+    writer: &mut impl Write,
+    resp: &HttpResponse,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    let mut head = String::with_capacity(256);
+    let _ = write!(head, "HTTP/1.1 {} {}\r\n", resp.status, resp.reason);
+    for (k, v) in &resp.headers {
+        if !k.eq_ignore_ascii_case("Content-Length") && !k.eq_ignore_ascii_case("Connection") {
+            let _ = write!(head, "{k}: {v}\r\n");
+        }
+    }
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(
+        head,
+        "Content-Length: {}\r\nConnection: {conn}\r\n\r\n",
+        resp.body.len()
+    );
+    writer.write_all(head.as_bytes())?;
+    if !resp.body.is_empty() {
+        writer.write_all(&resp.body)?;
+    }
+    writer.flush()
+}
+
+fn write_sse_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    let mut prefix = String::with_capacity(16);
+    let _ = write!(prefix, "{:x}\r\n", data.len());
+    stream.write_all(prefix.as_bytes())?;
+    stream.write_all(data)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+fn serve_sse_stream(stream: &mut TcpStream, state: &AppState, session_id: &str) {
+    let mut head = String::from(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream\r\n\
+         Cache-Control: no-cache\r\n\
+         Connection: keep-alive\r\n\
+         Transfer-Encoding: chunked\r\n",
+    );
+    if !session_id.is_empty() {
+        let _ = write!(head, "{MCP_SESSION_HEADER}: {session_id}\r\n");
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).is_err()
+        || write_sse_chunk(stream, b": connected\n\n").is_err()
+    {
+        return;
+    }
+
+    loop {
+        match poll_fd_or_wake(stream.as_raw_fd(), state.shutdown.wake_fd(), 25_000) {
+            PollOutcome::Woken | PollOutcome::PeerClosed | PollOutcome::Error(_) => break,
+            PollOutcome::Ready => {
+                if is_tcp_peer_closed(stream.as_raw_fd()) {
+                    break;
+                }
+                let mut discard = [0u8; 256];
+                let _ = stream.read(&mut discard);
+            }
+            PollOutcome::Timeout => {
+                if !session_id.is_empty() && !state.sessions.touch(session_id) {
+                    break;
+                }
+                if write_sse_chunk(stream, b": keepalive\n\n").is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn send_read_error(writer: &mut impl Write, err: &HttpReadError) {
+    let resp = match err {
+        HttpReadError::HeadTooLarge | HttpReadError::BodyTooLarge => {
+            HttpResponse::json(413, "Payload Too Large", &error_json("payload too large"))
+        }
+        HttpReadError::BadRequest(msg) => {
+            HttpResponse::json(400, "Bad Request", &error_json(msg))
+        }
+        HttpReadError::Io(_) => return,
+    };
+    let _ = write_http_response(writer, &resp, false);
+}
+
+pub fn serve_connection(stream: TcpStream, state: Arc<AppState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        if reader.buffer().is_empty()
+            && !matches!(
+                poll_fd_or_wake(reader.get_ref().as_raw_fd(), state.shutdown.wake_fd(), 60_000),
+                PollOutcome::Ready
+            )
+        {
+            break;
+        }
+
+        let mut stream_100 = reader.get_ref().try_clone().ok();
+        let mut on_100 = || {
+            if let Some(ref mut s) = stream_100 {
+                let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = s.flush();
+            }
+        };
+
+        let (req, keep_alive) = match read_http_request(&mut reader, &mut on_100) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => break,
+            Err(err) => {
+                send_read_error(reader.get_mut(), &err);
+                break;
+            }
+        };
+
+        if req.method == "GET" && req.path == state.mcp_path {
+            state.tasks.touch_activity();
+            if handle_sse_connection(&state, reader.get_mut(), &req, keep_alive) {
+                let mut tcp = reader.into_inner();
+                let sid = req.header(MCP_SESSION_HEADER).to_string();
+                serve_sse_stream(&mut tcp, &state, &sid);
+                break;
+            }
+            if !keep_alive {
+                break;
+            }
+            continue;
+        }
+
+        let resp = handle_http_request(&state, req);
+        if write_http_response(reader.get_mut(), &resp, keep_alive).is_err() || !keep_alive {
+            break;
+        }
+    }
+}
+
+fn handle_sse_connection(
+    state: &AppState,
+    writer: &mut impl Write,
+    req: &HttpRequest,
+    keep_alive: bool,
+) -> bool {
+    let start = Instant::now();
+    if state.verbose {
+        log_verbose_request(state, &req.method, &req.uri, &req.headers);
+    }
+    match validate_sse_request(state, req) {
+        Ok(sid) => {
+            if state.verbose {
+                let mut mock = HttpResponse::empty(200, "OK")
+                    .with_header("Content-Type", "text/event-stream");
+                if !sid.is_empty() {
+                    mock = mock.with_header(MCP_SESSION_HEADER, sid);
+                }
+                log_verbose_response(state, &req.method, &req.uri, &mock, start.elapsed());
+            }
+            true
+        }
+        Err(err_resp) => {
+            if state.verbose {
+                log_verbose_response(state, &req.method, &req.uri, &err_resp, start.elapsed());
+            }
+            let _ = write_http_response(writer, &err_resp, keep_alive);
+            false
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn test_session_store_prune() {
@@ -476,13 +830,14 @@ mod tests {
 
     #[test]
     fn test_format_safe_request_headers() {
-        let empty = HeaderMap::new();
+        let empty = Vec::new();
         assert_eq!(format_safe_request_headers(&empty), "none");
 
-        let mut headers = HeaderMap::new();
-        headers.insert("Accept", HeaderValue::from_static("application/json"));
-        headers.insert("Authorization", HeaderValue::from_static("Bearer secret"));
-        headers.insert(MCP_SESSION_HEADER, HeaderValue::from_static("mcp-123"));
+        let headers = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            (MCP_SESSION_HEADER.to_string(), "mcp-123".to_string()),
+        ];
         let formatted = format_safe_request_headers(&headers);
         assert!(formatted.contains("Accept=\"application/json\""));
         assert!(formatted.contains("Mcp-Session-Id=\"mcp-123\""));
@@ -497,8 +852,59 @@ mod tests {
             parse_rpc_payload(b"[{bad}]").unwrap_err()["error"]["code"],
             -32700
         );
-        let (msgs, is_batch) = parse_rpc_payload(b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]").unwrap();
+        let (msgs, is_batch) =
+            parse_rpc_payload(br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#).unwrap();
         assert!(is_batch);
         assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn test_read_http_request_content_length_and_chunked() {
+        let raw = b"POST /mcp?x=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n{}";
+        let mut cursor = Cursor::new(&raw[..]);
+        let mut got_100 = false;
+        let (req, keep_alive) = read_http_request(&mut cursor, &mut || got_100 = true)
+            .unwrap()
+            .unwrap();
+        assert!(got_100);
+        assert!(keep_alive);
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/mcp");
+        assert_eq!(req.body, b"{}");
+        assert!(read_http_request(&mut cursor, &mut || {}).unwrap().is_none());
+
+        let chunked = b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;ext=1\r\nhello\r\n1\r\n!\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        let mut c2 = Cursor::new(&chunked[..]);
+        let (req2, keep2) = read_http_request(&mut c2, &mut || {}).unwrap().unwrap();
+        assert!(!keep2);
+        assert_eq!(req2.body, b"hello!");
+
+        let too_big = format!("POST /mcp HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_POST_BODY_BYTES + 1);
+        let mut c3 = Cursor::new(too_big.as_bytes());
+        assert!(matches!(
+            read_http_request(&mut c3, &mut || {}),
+            Err(HttpReadError::BodyTooLarge)
+        ));
+
+        let bad = b"BAD REQUEST\r\n\r\n";
+        let mut c4 = Cursor::new(&bad[..]);
+        assert!(matches!(
+            read_http_request(&mut c4, &mut || {}),
+            Err(HttpReadError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn test_write_http_response() {
+        let resp = HttpResponse::json(200, "OK", &JsonValue::object(vec![("ok", JsonValue::Bool(true))]))
+            .with_header(MCP_SESSION_HEADER, "mcp-1");
+        let mut out = Vec::new();
+        write_http_response(&mut out, &resp, true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("Mcp-Session-Id: mcp-1\r\n"));
+        assert!(text.contains("Connection: keep-alive\r\n"));
+        assert!(text.ends_with("\r\n\r\n{\"ok\":true}"));
     }
 }

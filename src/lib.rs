@@ -5,5 +5,6 @@ pub mod json;
 pub mod mcp;
 pub mod safety;
 pub mod server;
+pub mod sync;
 pub mod task;
 pub mod time;

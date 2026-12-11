@@ -98,7 +98,7 @@ impl McpDispatcher {
         Self { tasks, server_name }
     }
 
-    pub async fn handle_request(&self, msg: JsonRpcMessage) -> JsonValue {
+    pub fn handle_request(&self, msg: JsonRpcMessage) -> JsonValue {
         if let Err((code, err_msg)) = validate_rpc_request(&msg) {
             return rpc_error(msg.id, code, err_msg);
         }
@@ -113,7 +113,7 @@ impl McpDispatcher {
                     JsonValue::Raw(TOOL_DEFINITIONS_JSON.to_string()),
                 )]),
             ),
-            "tools/call" => self.handle_tools_call(msg.id, msg.params).await,
+            "tools/call" => self.handle_tools_call(msg.id, msg.params),
             other => rpc_error(msg.id, -32601, format!("method not found: {other}")),
         }
     }
@@ -153,18 +153,14 @@ impl McpDispatcher {
         )
     }
 
-    async fn handle_tools_call(
-        &self,
-        id: Option<JsonValue>,
-        params: Option<JsonValue>,
-    ) -> JsonValue {
+    fn handle_tools_call(&self, id: Option<JsonValue>, params: Option<JsonValue>) -> JsonValue {
         let params_val = params.unwrap_or(JsonValue::Null);
         let name = match obj_req_str(&params_val, "name") {
             Ok(n) => n,
             Err(e) => return rpc_error(id, -32602, format!("invalid tools/call params: {e}")),
         };
         let arguments = params_val.get("arguments").cloned();
-        let (text, is_err) = self.call_tool(&name, arguments).await;
+        let (text, is_err) = self.call_tool(&name, arguments);
         rpc_result(
             id,
             JsonValue::object(vec![
@@ -180,29 +176,29 @@ impl McpDispatcher {
         )
     }
 
-    async fn call_tool(&self, name: &str, raw_args: Option<JsonValue>) -> (String, bool) {
+    fn call_tool(&self, name: &str, raw_args: Option<JsonValue>) -> (String, bool) {
         let args = raw_args.unwrap_or(JsonValue::Null);
         match name {
-            "run_cmd" => self.call_run_cmd(args).await,
-            "get_task_status" => self.call_get_task_status(args).await,
-            "cancel_task" => self.call_cancel_task(args).await,
-            "list_tasks" => self.call_list_tasks(args).await,
+            "run_cmd" => self.call_run_cmd(args),
+            "get_task_status" => self.call_get_task_status(args),
+            "cancel_task" => self.call_cancel_task(args),
+            "list_tasks" => self.call_list_tasks(args),
             other => (format!("unknown tool: {other}"), true),
         }
     }
 
-    async fn call_run_cmd(&self, args: JsonValue) -> (String, bool) {
+    fn call_run_cmd(&self, args: JsonValue) -> (String, bool) {
         let parsed = match parse_run_cmd_args(&args) {
             Ok(a) => a,
             Err(e) => return (format!("invalid arguments for run_cmd: {e}"), true),
         };
-        match self.tasks.run_command(parsed).await {
+        match self.tasks.run_command(parsed) {
             Ok(resp) => (resp.to_json().to_json_string(), false),
             Err(e) => (e, true),
         }
     }
 
-    async fn call_get_task_status(&self, args: JsonValue) -> (String, bool) {
+    fn call_get_task_status(&self, args: JsonValue) -> (String, bool) {
         let (task_id, wait_sec, tail_lines) = match parse_status_args(&args) {
             Ok(v) => v,
             Err(e) => return (format!("invalid arguments for get_task_status: {e}"), true),
@@ -211,17 +207,13 @@ impl McpDispatcher {
         if trimmed.is_empty() {
             return ("task_id is required".to_string(), true);
         }
-        match self
-            .tasks
-            .get_task_status(trimmed, wait_sec, tail_lines)
-            .await
-        {
+        match self.tasks.get_task_status(trimmed, wait_sec, tail_lines) {
             Ok(resp) => (resp.to_json().to_json_string(), false),
             Err(e) => (e, true),
         }
     }
 
-    async fn call_cancel_task(&self, args: JsonValue) -> (String, bool) {
+    fn call_cancel_task(&self, args: JsonValue) -> (String, bool) {
         let task_id = match obj_req_str(&args, "task_id") {
             Ok(s) => s,
             Err(e) => return (format!("invalid arguments for cancel_task: {e}"), true),
@@ -230,13 +222,13 @@ impl McpDispatcher {
         if trimmed.is_empty() {
             return ("task_id is required".to_string(), true);
         }
-        match self.tasks.cancel_task(trimmed).await {
+        match self.tasks.cancel_task(trimmed) {
             Ok(resp) => (resp.to_json().to_json_string(), false),
             Err(e) => (e, true),
         }
     }
 
-    async fn call_list_tasks(&self, args: JsonValue) -> (String, bool) {
+    fn call_list_tasks(&self, args: JsonValue) -> (String, bool) {
         let (status, limit_opt) = if args.is_null() {
             (None, None)
         } else {
@@ -253,7 +245,7 @@ impl McpDispatcher {
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let resp = self.tasks.list_tasks(filter, limit).await;
+        let resp = self.tasks.list_tasks(filter, limit);
         (resp.to_json().to_json_string(), false)
     }
 }
@@ -333,17 +325,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_validate_rpc_and_tool_error_paths() {
+    #[test]
+    fn test_validate_rpc_and_tool_error_paths() {
         let d = dispatcher();
 
         let empty = JsonRpcMessage::from_json(parse_json(b"{}").unwrap()).unwrap();
-        let resp = d.handle_request(empty).await;
+        let resp = d.handle_request(empty);
         assert_eq!(resp["error"]["code"], -32600);
 
         let no_method =
             JsonRpcMessage::from_json(parse_json(br#"{"jsonrpc":"2.0","id":1}"#).unwrap()).unwrap();
-        let resp = d.handle_request(no_method).await;
+        let resp = d.handle_request(no_method);
         assert_eq!(resp["error"]["code"], -32600);
 
         for (tool, raw_args) in [
@@ -360,11 +352,11 @@ mod tests {
             ("list_tasks", r#"{"status":"bogus"}"#),
         ] {
             let args = parse_json(raw_args.as_bytes()).unwrap();
-            let (text, is_err) = d.call_tool(tool, Some(args)).await;
+            let (text, is_err) = d.call_tool(tool, Some(args));
             assert!(is_err, "expected error for {tool}: got {text}");
         }
 
-        let (text, is_err) = d.call_tool("list_tasks", None).await;
+        let (text, is_err) = d.call_tool("list_tasks", None);
         assert!(!is_err, "expected ok for empty list_tasks: {text}");
     }
 }
