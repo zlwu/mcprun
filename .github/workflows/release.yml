@@ -52,16 +52,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
         with:
           targets: ${{ matrix.target }}
+          components: rust-src
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: nightly-${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build size-optimized release binary
+        env:
+          RUSTFLAGS: "-Z location-detail=none -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort"
+        run: >
+          cargo build --release --locked --target ${{ matrix.target }}
+          -Z build-std=std,panic_abort
 
       - name: Package tarball
         shell: bash

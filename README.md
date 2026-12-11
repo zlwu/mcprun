@@ -2,7 +2,7 @@
 
 Lightweight, single-binary Rust MCP Streamable HTTP server for executing host shell commands outside a client sandbox (macOS / Unix).
 
-Zero-config HTTP-only MCP server with pure in-memory output buffering and size-optimized release builds (~1.4 MB).
+Zero-config HTTP-only MCP server with pure in-memory output buffering, only 3 leaf crate dependencies (`httparse`, `libc`, `regex-lite`, zero transitive dependencies), and ultra-compact release builds (~494 KiB on stable Rust; ~234 KiB with nightly `-Z build-std`).
 
 ## Features
 
@@ -11,14 +11,22 @@ Zero-config HTTP-only MCP server with pure in-memory output buffering and size-o
 - **Pure In-Memory Ring Buffer**: Keeps up to 256 KiB of combined `stdout`/`stderr` per task in memory with ANSI/CR stripping and truncation tracking (no log files written to disk).
 - **Process-Group Supervision**: Spawns commands in their own process group (`setpgid`) and terminates with `SIGTERM` followed by `SIGKILL` after 5s on cancellation, timeout, or graceful shutdown.
 - **Dangerous Command Filter**: Built-in regex filter blocking common destructive patterns (e.g. `rm -rf /`, `git push --force`, `git reset --hard`, `mkfs`, `dd of=/dev/`, `chmod -R 777 /`, fork bomb, `shutdown`/`reboot`), toggleable or extensible via CLI flags.
-- **Size-Optimized Binary**: Built with `opt-level = "z"`, LTO, `codegen-units = 1`, `panic = "abort"`, and stripped symbols.
+- **Size-Optimized Binary**: Built with `opt-level = "z"`, LTO, `codegen-units = 1`, `panic = "abort"`, stripped symbols, and only 3 zero-transitive-dependency crates (`httparse`, `libc`, `regex-lite`) over pure `std` threads/TCP/JSON/CLI/time (~494 KiB on stable Rust; ~234 KiB in release builds with nightly `-Z build-std` + `-C panic=immediate-abort`).
 
 ## Quick Start
 
-Build and run:
+Build and run (stable Rust, ~494 KiB):
 
 ```bash
 cargo build --release
+./target/release/mcprun
+```
+
+Or build the ultra-compact release binary (nightly Rust with `rust-src`, ~234 KiB):
+
+```bash
+RUSTFLAGS="-Z location-detail=none -C force-unwind-tables=no -Z unstable-options -C panic=immediate-abort" \
+  cargo +nightly build --release -Z build-std=std,panic_abort
 ./target/release/mcprun
 ```
 
