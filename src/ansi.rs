@@ -201,6 +201,10 @@ pub fn cap_output_bytes(s: &str, max_bytes: usize) -> (String, bool) {
     (out, true)
 }
 
+const LOG_COL_SUBJECT_WIDTH: usize = 14;
+const LOG_COL_SEQ_WIDTH: usize = 4;
+const LOG_COL_NO_SEQ_WIDTH: usize = LOG_COL_SUBJECT_WIDTH + 2 + LOG_COL_SEQ_WIDTH;
+
 /// TTY-aware terminal styling for restrained stderr diagnostics.
 #[derive(Debug, Clone, Copy)]
 pub struct Logger {
@@ -261,6 +265,25 @@ impl Logger {
     pub fn log(&self, msg: &str) {
         let now = crate::time::format_local_hms();
         eprintln!("{}  {}", self.dim(&now), msg);
+    }
+
+    pub fn format_event(&self, badge: &str, subject: &str, seq: Option<u64>, detail: &str) -> String {
+        match seq {
+            Some(n) => {
+                let subj = format!("{subject:<LOG_COL_SUBJECT_WIDTH$}");
+                let seq_str = format!("#{n}");
+                let seq_col = format!("{seq_str:<LOG_COL_SEQ_WIDTH$}");
+                format!("{badge}  {}  {}  {detail}", self.bold(&subj), self.dim(&seq_col))
+            }
+            None => {
+                let subj = format!("{subject:<LOG_COL_NO_SEQ_WIDTH$}");
+                format!("{badge}  {}  {detail}", self.bold(&subj))
+            }
+        }
+    }
+
+    pub fn log_event(&self, badge: &str, subject: &str, seq: Option<u64>, detail: &str) {
+        self.log(&self.format_event(badge, subject, seq, detail));
     }
 }
 
@@ -496,5 +519,37 @@ mod tests {
         assert!(small_trunc);
         assert!(small.len() <= 10);
         assert_eq!(small, "你好世");
+    }
+
+    #[test]
+    fn test_logger_format_event_alignment() {
+        let plain = Logger::disabled();
+        let cli_line = plain.format_event("▸ CLI   ", "run_cmd", Some(1), r#"/tmp · "echo hi""#);
+        let http_line = plain.format_event("→ HTTP  ", "POST /mcp", None, "Accept=\"*/*\"");
+
+        assert_eq!(
+            cli_line,
+            "▸ CLI     run_cmd         #1    /tmp · \"echo hi\""
+        );
+        assert_eq!(
+            http_line,
+            "→ HTTP    POST /mcp             Accept=\"*/*\""
+        );
+        // Detail columns align vertically at char index 32 (8 badge + 2 + 14 subject + 2 + 4 seq + 2)
+        let cli_detail_col = cli_line[..cli_line.find("/tmp").unwrap()].chars().count();
+        let http_detail_col = http_line[..http_line.find("Accept").unwrap()].chars().count();
+        assert_eq!(cli_detail_col, 32);
+        assert_eq!(http_detail_col, 32);
+
+        // Long subject is preserved without truncation
+        let long_line = plain.format_event("→ HTTP  ", "POST /very/long/endpoint/path", None, "ok");
+        assert!(long_line.contains("POST /very/long/endpoint/path"));
+        assert!(long_line.ends_with("  ok"));
+
+        // Colored logger wraps subject (bold) and #seq (dim)
+        let colored = Logger::with_color(true);
+        let c_line = colored.format_event("▸ CLI   ", "run_cmd", Some(12), "detail");
+        assert!(c_line.contains("\x1b[1mrun_cmd       \x1b[0m"));
+        assert!(c_line.contains("\x1b[2m#12 \x1b[0m"));
     }
 }

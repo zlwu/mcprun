@@ -177,12 +177,12 @@ pub fn handle_http_request(state: &AppState, req: HttpRequest) -> HttpResponse {
 
 fn log_verbose_request(state: &AppState, method: &str, uri: &str, headers: &[(String, String)]) {
     let req_headers = format_safe_request_headers(headers);
-    state.logger.log(&format!(
-        "{}  {}  {}",
-        state.logger.cyan("→ HTTP  "),
-        state.logger.bold(&format!("{method} {uri}")),
-        state.logger.dim(&req_headers)
-    ));
+    state.logger.log_event(
+        &state.logger.cyan("→ HTTP  "),
+        &format!("{method} {uri}"),
+        None,
+        &state.logger.dim(&req_headers),
+    );
 }
 
 fn log_verbose_response(
@@ -202,12 +202,12 @@ fn log_verbose_response(
         parts.push(format!("ct={ct:?}"));
     }
     parts.push(format_duration_brief(elapsed));
-    state.logger.log(&format!(
-        "{}  {}  {}",
-        state.logger.dim("← HTTP  "),
-        state.logger.dim(&format!("{method} {uri}")),
-        state.logger.dim(&parts.join(" · "))
-    ));
+    state.logger.log_event(
+        &state.logger.dim("← HTTP  "),
+        &format!("{method} {uri}"),
+        None,
+        &state.logger.dim(&parts.join(" · ")),
+    );
 }
 
 fn route_request(state: &AppState, req: HttpRequest) -> HttpResponse {
@@ -394,25 +394,29 @@ fn dispatch_rpc_messages(
             && method_name == "initialize"
             && let Some(res) = resp.get("result")
         {
-            state.logger.log(&format!(
-                "{}  protocol={} · serverInfo={}",
-                state.logger.cyan("  ↳ init"),
-                res.get("protocolVersion")
-                    .map_or_else(|| "null".to_string(), JsonValue::to_json_string),
-                res.get("serverInfo")
-                    .map_or_else(|| "null".to_string(), JsonValue::to_json_string)
-            ));
+            state.logger.log_event(
+                &state.logger.cyan("  ↳ init"),
+                "initialize",
+                None,
+                &state.logger.dim(&format!(
+                    "protocol={} · serverInfo={}",
+                    res.get("protocolVersion")
+                        .map_or_else(|| "null".to_string(), JsonValue::to_json_string),
+                    res.get("serverInfo")
+                        .map_or_else(|| "null".to_string(), JsonValue::to_json_string)
+                )),
+            );
         }
         responses.push(resp);
     }
 
     if state.verbose && !methods.is_empty() {
-        state.logger.log(&format!(
-            "{}  methods=[{}] · session={:?}",
-            state.logger.dim("  ↳ RPC "),
-            methods.join(", "),
-            session_id
-        ));
+        state.logger.log_event(
+            &state.logger.dim("  ↳ RPC "),
+            &methods.join(","),
+            None,
+            &state.logger.dim(&format!("session={session_id:?}")),
+        );
     }
     responses
 }

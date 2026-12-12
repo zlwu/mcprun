@@ -564,14 +564,16 @@ impl TaskManager {
             .insert(task_id.clone(), Arc::clone(&entry));
 
         let preview_limit = if self.verbose { 200 } else { 60 };
-        self.logger.log(&format!(
-            "{}  {}  {}  {} · {:?}",
-            self.logger.magenta("▸ CLI   "),
-            self.logger.dim(&format!("#{seq:<3}")),
-            self.logger.bold("shell       "),
-            self.logger.dim(&cwd),
-            short_preview(&cmd_owned, preview_limit)
-        ));
+        self.logger.log_event(
+            &self.logger.magenta("▸ CLI   "),
+            "run_cmd",
+            Some(seq),
+            &format!(
+                "{} · {:?}",
+                self.logger.dim(&cwd),
+                short_preview(&cmd_owned, preview_limit)
+            ),
+        );
 
         let mgr = Arc::clone(self);
         std::thread::spawn(move || {
@@ -717,17 +719,19 @@ impl TaskManager {
             ),
             None => String::new(),
         };
-        self.logger.log(&format!(
-            "{}  {}  {}  {}{}",
-            badge,
-            self.logger.dim(&format!("#{seq:<3}")),
-            self.logger.bold("shell       "),
-            self.logger.dim(&format!(
-                "exit={exit_code} · elapsed={}",
-                format_duration_brief(elapsed)
-            )),
-            err_suffix
-        ));
+        self.logger.log_event(
+            &badge,
+            "run_cmd",
+            Some(seq),
+            &format!(
+                "{}{}",
+                self.logger.dim(&format!(
+                    "exit={exit_code} · elapsed={}",
+                    format_duration_brief(elapsed)
+                )),
+                err_suffix
+            ),
+        );
     }
 
     pub fn get_task_status(
