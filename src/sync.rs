@@ -356,15 +356,19 @@ mod tests {
         assert_eq!(wg.count(), 2);
         assert!(!wg.wait_timeout(Duration::from_millis(15)));
 
-        drop(g1);
-        assert_eq!(wg.count(), 1);
-
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+        let h1 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            drop(g1);
+        });
+        let h2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
             drop(g2);
         });
+        let start = std::time::Instant::now();
         assert!(wg.wait_timeout(Duration::from_secs(2)));
+        assert!(start.elapsed() < Duration::from_millis(500));
         assert_eq!(wg.count(), 0);
-        handle.join().unwrap();
+        h1.join().unwrap();
+        h2.join().unwrap();
     }
 }
