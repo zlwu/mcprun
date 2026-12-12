@@ -57,6 +57,7 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     pub mcp_path: String,
     pub server_name: String,
+    pub auth_token: Option<String>,
     pub shell: ShellCommand,
     pub default_timeout_sec: u64,
     pub max_concurrent: usize,
@@ -75,6 +76,12 @@ impl ServerConfig {
             "" => DEFAULT_SERVER_NAME.to_string(),
             trimmed => trimmed.to_string(),
         };
+        let auth_token = cli
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let idle_timeout = cli
             .idle_timeout
             .as_deref()
@@ -90,6 +97,7 @@ impl ServerConfig {
             listen_addr,
             mcp_path,
             server_name,
+            auth_token,
             shell,
             default_timeout_sec: cli.timeout.max(1),
             max_concurrent: cli.max_concurrent.max(1),
@@ -107,6 +115,7 @@ pub struct Cli {
     pub addr: String,
     pub path: String,
     pub name: String,
+    pub token: Option<String>,
     pub shell: Option<String>,
     pub timeout: u64,
     pub max_concurrent: usize,
@@ -124,6 +133,7 @@ impl Default for Cli {
             addr: DEFAULT_ADDR.to_string(),
             path: DEFAULT_MCP_PATH.to_string(),
             name: DEFAULT_SERVER_NAME.to_string(),
+            token: None,
             shell: None,
             timeout: 300,
             max_concurrent: 8,
@@ -179,6 +189,7 @@ impl Cli {
             ("MCPRUN_ADDR", |c, v| c.addr = v),
             ("MCPRUN_PATH", |c, v| c.path = v),
             ("MCPRUN_NAME", |c, v| c.name = v),
+            ("MCPRUN_TOKEN", |c, v| c.token = Some(v)),
             ("MCPRUN_SHELL", |c, v| c.shell = Some(v)),
             ("MCPRUN_IDLE_TIMEOUT", |c, v| c.idle_timeout = Some(v)),
         ];
@@ -328,6 +339,7 @@ fn apply_string_flag(
         ("--addr", |c, v| c.addr = v),
         ("--path", |c, v| c.path = v),
         ("--name", |c, v| c.name = v),
+        ("--token", |c, v| c.token = Some(v)),
         ("--shell", |c, v| c.shell = Some(v)),
         ("--idle-timeout", |c, v| c.idle_timeout = Some(v)),
         ("--block-pattern", |c, v| c.block_patterns.push(v)),
@@ -388,6 +400,7 @@ Options:\n\
   --addr <ADDR>            HTTP listen address [env: MCPRUN_ADDR] [default: 127.0.0.1:8765]\n\
   --path <PATH>            MCP HTTP endpoint path [env: MCPRUN_PATH] [default: /mcp]\n\
   --name <NAME>            MCP server name and title [env: MCPRUN_NAME] [default: mcprun]\n\
+  --token <TOKEN>          Optional Bearer auth token [env: MCPRUN_TOKEN]\n\
   --shell <SHELL>          Shell binary override [env: MCPRUN_SHELL]\n\
   --timeout <SEC>          Default command timeout in seconds [env: MCPRUN_TIMEOUT] [default: 300]\n\
   --max-concurrent <N>     Maximum concurrent commands [env: MCPRUN_MAX_CONCURRENT] [default: 8]\n\
@@ -778,6 +791,14 @@ mod tests {
 
         let bad_cli = Cli::parse_from_slice(&["--block-pattern", "["]).unwrap();
         assert!(ServerConfig::from_cli(bad_cli).is_err());
+
+        let ws_token_cli = Cli::parse_from_slice(&["--token", "   "]).unwrap();
+        let ws_cfg = ServerConfig::from_cli(ws_token_cli).unwrap();
+        assert_eq!(ws_cfg.auth_token, None);
+
+        let tok_cli = Cli::parse_from_slice(&["--token", "  secret-123  "]).unwrap();
+        let tok_cfg = ServerConfig::from_cli(tok_cli).unwrap();
+        assert_eq!(tok_cfg.auth_token.as_deref(), Some("secret-123"));
     }
 
     #[test]
@@ -786,6 +807,7 @@ mod tests {
             "MCPRUN_ADDR" => Some("0.0.0.0:9000".to_string()),
             "MCPRUN_PATH" => Some("custom".to_string()),
             "MCPRUN_NAME" => Some("env-srv".to_string()),
+            "MCPRUN_TOKEN" => Some("env-secret".to_string()),
             "MCPRUN_SHELL" => Some("/bin/sh".to_string()),
             "MCPRUN_TIMEOUT" => Some("45".to_string()),
             "MCPRUN_MAX_CONCURRENT" => Some("3".to_string()),
@@ -797,9 +819,15 @@ mod tests {
             _ => None,
         };
         let CliAction::Run(cli) = Cli::parse_with_env(
-            ["--addr=127.0.0.1:7000", "--block-pattern", "foo", "--block-pattern=bar"]
-                .into_iter()
-                .map(str::to_string),
+            [
+                "--addr=127.0.0.1:7000",
+                "--token=cli-secret",
+                "--block-pattern",
+                "foo",
+                "--block-pattern=bar",
+            ]
+            .into_iter()
+            .map(str::to_string),
             env_map,
         )
         .unwrap() else {
@@ -808,6 +836,7 @@ mod tests {
         assert_eq!(cli.addr, "127.0.0.1:7000");
         assert_eq!(cli.path, "custom");
         assert_eq!(cli.name, "env-srv");
+        assert_eq!(cli.token.as_deref(), Some("cli-secret"));
         assert_eq!(cli.shell.as_deref(), Some("/bin/sh"));
         assert_eq!(cli.timeout, 45);
         assert_eq!(cli.max_concurrent, 3);
@@ -817,6 +846,13 @@ mod tests {
         assert!(cli.allow_dangerous);
         assert!(cli.verbose);
         assert_eq!(cli.block_patterns, vec!["foo", "bar"]);
+
+        let CliAction::Run(env_only_cli) =
+            Cli::parse_with_env(Vec::<String>::new(), env_map).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(env_only_cli.token.as_deref(), Some("env-secret"));
 
         let flag_cli = Cli::parse_from_slice(&[
             "--path=/p",

@@ -78,6 +78,7 @@ pub struct AppState {
     pub tasks: Arc<TaskManager>,
     pub sessions: Arc<SessionStore>,
     pub mcp_path: String,
+    pub auth_token: Option<String>,
     pub shutdown: ShutdownSignal,
     pub logger: Logger,
     pub verbose: bool,
@@ -258,7 +259,46 @@ fn handle_mcp_get(state: &AppState, req: &HttpRequest) -> HttpResponse {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn is_authorized(expected: Option<&str>, headers: &[(String, String)]) -> bool {
+    let Some(secret) = expected else {
+        return true;
+    };
+    let raw = header_lookup(headers, "Authorization");
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer")
+        && constant_time_eq(token.trim().as_bytes(), secret.as_bytes())
+}
+
+fn check_mcp_auth(state: &AppState, headers: &[(String, String)]) -> Result<(), HttpResponse> {
+    if is_authorized(state.auth_token.as_deref(), headers) {
+        return Ok(());
+    }
+    Err(
+        HttpResponse::json(
+            401,
+            "Unauthorized",
+            &error_json("unauthorized: missing or invalid bearer token"),
+        )
+        .with_header("WWW-Authenticate", r#"Bearer realm="mcprun""#),
+    )
+}
+
 fn handle_mcp(state: &AppState, req: HttpRequest) -> HttpResponse {
+    if req.method != "OPTIONS"
+        && let Err(resp) = check_mcp_auth(state, &req.headers)
+    {
+        return resp;
+    }
     state.tasks.touch_activity();
 
     match req.method.as_str() {
@@ -422,6 +462,7 @@ fn accepts_event_stream(accept: &str) -> bool {
 }
 
 fn validate_sse_request(state: &AppState, req: &HttpRequest) -> Result<String, HttpResponse> {
+    check_mcp_auth(state, &req.headers)?;
     if !accepts_event_stream(req.header("Accept")) {
         return Err(HttpResponse::json(
             406,
@@ -713,7 +754,11 @@ fn sse_handle_ready(stream: &mut TcpStream) -> bool {
 
 fn sse_handle_timeout(writer: &mut impl Write, state: &AppState, session_id: &str) -> bool {
     let valid = session_id.is_empty() || state.sessions.touch(session_id);
-    valid && write_sse_chunk(writer, b": keepalive\n\n").is_ok()
+    if !valid {
+        return false;
+    }
+    state.tasks.touch_activity();
+    write_sse_chunk(writer, b": keepalive\n\n").is_ok()
 }
 
 fn sse_poll_step(stream: &mut TcpStream, state: &AppState, session_id: &str) -> bool {
@@ -767,8 +812,8 @@ fn dispatch_conn_request(
     keep_alive: bool,
 ) -> ConnStep {
     if req.method == "GET" && req.path == state.mcp_path {
-        state.tasks.touch_activity();
         if handle_sse_connection(state, reader.get_mut(), &req, keep_alive) {
+            state.tasks.touch_activity();
             return ConnStep::UpgradeSse(req.header(MCP_SESSION_HEADER).to_string());
         }
         return if keep_alive { ConnStep::Continue } else { ConnStep::Close };
@@ -978,17 +1023,22 @@ mod tests {
         let sid = sessions.create();
         let state = AppState {
             dispatcher: Arc::new(McpDispatcher::new(Arc::clone(&tasks), "mcprun".into())),
-            tasks,
+            tasks: Arc::clone(&tasks),
             sessions: Arc::clone(&sessions),
             mcp_path: "/mcp".into(),
+            auth_token: None,
             shutdown: ShutdownSignal::new().unwrap(),
             logger: Logger::disabled(),
             verbose: false,
         };
 
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(tasks.idle_duration() >= Duration::from_millis(30));
+
         let mut out = Vec::new();
         assert!(sse_handle_timeout(&mut out, &state, ""));
         assert!(String::from_utf8(out).unwrap().contains(": keepalive\n\n"));
+        assert!(tasks.idle_duration() < Duration::from_millis(30));
 
         let mut out2 = Vec::new();
         assert!(sse_handle_timeout(&mut out2, &state, &sid));

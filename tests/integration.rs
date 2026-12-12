@@ -14,9 +14,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn test_app_with_verbose(
+fn test_app_with_options(
     server_name: &str,
     verbose: bool,
+    auth_token: Option<&str>,
 ) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
     let filter = CommandFilter::new(false, &[]).unwrap();
     let tasks = Arc::new(TaskManager::new(TaskConfig {
@@ -43,11 +44,19 @@ fn test_app_with_verbose(
         tasks: Arc::clone(&tasks),
         sessions,
         mcp_path: "/mcp".to_string(),
+        auth_token: auth_token.map(str::to_string),
         shutdown: shutdown.clone(),
         logger: Logger::disabled(),
         verbose,
     });
     (state, tasks, shutdown)
+}
+
+fn test_app_with_verbose(
+    server_name: &str,
+    verbose: bool,
+) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
+    test_app_with_options(server_name, verbose, None)
 }
 
 fn test_app(server_name: &str) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
@@ -544,6 +553,7 @@ fn test_http_options_405_health_and_sse_over_tcp() {
         listen_addr: addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
@@ -647,6 +657,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
@@ -677,6 +688,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
@@ -728,6 +740,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr: occ_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
@@ -756,6 +769,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr: ok_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
@@ -775,4 +789,157 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         Logger::disabled(),
     );
     assert!(ok_res.is_ok());
+}
+
+#[test]
+fn test_bearer_auth_mcp_and_tcp_sse() {
+    let secret = "top-secret-token";
+    let (app, _tasks, _tx) = test_app_with_options("mcprun", false, Some(secret));
+
+    // GET /health and OPTIONS /mcp remain unauthenticated
+    assert_eq!(send_req(&app, "GET", "/health", vec![], "").status, 200);
+    assert_eq!(send_req(&app, "OPTIONS", "/mcp", vec![], "").status, 204);
+
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+
+    // Missing, wrong, Basic, or bare Bearer Authorization -> 401 + WWW-Authenticate
+    for auth in ["", "Bearer wrong", "Basic top-secret-token", "Bearer"] {
+        let mut hdrs = vec![("Content-Type", "application/json")];
+        if !auth.is_empty() {
+            hdrs.push(("Authorization", auth));
+        }
+        let resp = send_req(&app, "POST", "/mcp", hdrs, init_body);
+        assert_eq!(resp.status, 401, "auth={auth:?}");
+        assert!(resp.header("WWW-Authenticate").contains("Bearer"));
+    }
+
+    // Valid case-insensitive "bearer <secret>" -> 200 + session id
+    let ok_resp = send_req(
+        &app,
+        "POST",
+        "/mcp",
+        vec![
+            ("Content-Type", "application/json"),
+            ("Authorization", "bearer top-secret-token"),
+        ],
+        init_body,
+    );
+    assert_eq!(ok_resp.status, 200);
+    let sid = ok_resp.header("Mcp-Session-Id").to_string();
+    assert!(!sid.is_empty());
+
+    // GET /mcp SSE handler without auth -> 401; with auth -> 200
+    assert_eq!(
+        send_req(&app, "GET", "/mcp", vec![("Accept", "text/event-stream")], "").status,
+        401
+    );
+    assert_eq!(
+        send_req(
+            &app,
+            "GET",
+            "/mcp",
+            vec![
+                ("Accept", "text/event-stream"),
+                ("Authorization", "Bearer top-secret-token"),
+            ],
+            "",
+        )
+        .status,
+        200
+    );
+
+    // DELETE /mcp without auth -> 401; with auth -> 200
+    assert_eq!(
+        send_req(&app, "DELETE", "/mcp", vec![("Mcp-Session-Id", &sid)], "").status,
+        401
+    );
+    assert_eq!(
+        send_req(
+            &app,
+            "DELETE",
+            "/mcp",
+            vec![
+                ("Mcp-Session-Id", &sid),
+                ("Authorization", "Bearer top-secret-token"),
+            ],
+            "",
+        )
+        .status,
+        200
+    );
+
+    // Real TCP server: SSE rejects missing/wrong token with 401 and accepts valid Bearer
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = ServerConfig {
+        configured_addr: addr.to_string(),
+        listen_addr: addr,
+        mcp_path: "/mcp".into(),
+        server_name: "mcprun".into(),
+        auth_token: Some(secret.into()),
+        shell: ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        },
+        default_timeout_sec: 10,
+        max_concurrent: 2,
+        max_tasks: 20,
+        task_ttl: Duration::from_secs(60),
+        idle_timeout: None,
+        filter: CommandFilter::new(false, &[]).unwrap(),
+        verbose: false,
+    };
+    let shutdown = ShutdownSignal::new().unwrap();
+    let srv_shutdown = shutdown.clone();
+    let srv_handle = std::thread::spawn(move || {
+        run_server_with_listener(
+            cfg,
+            listener,
+            srv_shutdown,
+            Duration::from_secs(30),
+            Logger::disabled(),
+        )
+    });
+
+    let mut unauth_sse = TcpStream::connect(addr).unwrap();
+    unauth_sse
+        .write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut unauth_buf = Vec::new();
+    unauth_sse.read_to_end(&mut unauth_buf).unwrap();
+    let unauth_str = String::from_utf8_lossy(&unauth_buf);
+    assert!(unauth_str.contains("401 Unauthorized"), "{unauth_str}");
+    assert!(unauth_str.contains("WWW-Authenticate: Bearer"), "{unauth_str}");
+
+    let mut auth_sse = TcpStream::connect(addr).unwrap();
+    auth_sse
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    auth_sse
+        .write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nAuthorization: Bearer top-secret-token\r\n\r\n")
+        .unwrap();
+    let mut collected = String::new();
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match auth_sse.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if collected.contains(": connected\n\n") {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("read sse error: {e}"),
+        }
+    }
+    assert!(
+        collected.contains("200 OK") && collected.contains(": connected\n\n"),
+        "unexpected SSE response:\n{collected}"
+    );
+    drop(auth_sse);
+
+    shutdown.trigger();
+    assert!(srv_handle.join().unwrap().is_ok());
 }

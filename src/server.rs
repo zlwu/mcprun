@@ -26,12 +26,17 @@ pub fn format_startup_diagnostics(
     } else {
         &config.configured_addr
     };
-    if !is_loopback_listen_addr(check_addr) {
+    let auth_mode = if config.auth_token.is_some() {
+        "bearer"
+    } else {
+        "none"
+    };
+    if !is_loopback_listen_addr(check_addr) && config.auth_token.is_none() {
         lines.push(format!(
             "{}  {}",
             logger.bold_red("⚠ SECURITY WARNING"),
             logger.red(&format!(
-                "non-loopback listen address {check_addr} exposes the server to external network interfaces! MCP HTTP has no built-in authentication; confirm the risk or use {DEFAULT_ADDR}"
+                "non-loopback listen address {check_addr} exposes the server to external network interfaces! Enable Bearer auth via --token / MCPRUN_TOKEN or use {DEFAULT_ADDR}"
             ))
         ));
     }
@@ -40,7 +45,7 @@ pub fn format_startup_diagnostics(
         "{}  {}",
         logger.bold_green("● MCP HTTP ready"),
         logger.dim(&format!(
-            "name={} · listen={bound_addr} · endpoint={endpoint} · PID={}",
+            "name={} · listen={bound_addr} · endpoint={endpoint} · auth={auth_mode} · PID={}",
             config.server_name,
             std::process::id()
         ))
@@ -148,6 +153,7 @@ pub fn run_server_with_listener(
         tasks: Arc::clone(&tasks),
         sessions: Arc::clone(&sessions),
         mcp_path: config.mcp_path.clone(),
+        auth_token: config.auth_token.clone(),
         shutdown: shutdown.clone(),
         logger,
         verbose: config.verbose,
@@ -224,11 +230,12 @@ mod tests {
     #[test]
     fn test_format_startup_diagnostics_loopback_and_public() {
         let logger = Logger::disabled();
-        let make_cfg = |configured_addr: &str| ServerConfig {
+        let make_cfg = |configured_addr: &str, auth_token: Option<&str>| ServerConfig {
             configured_addr: configured_addr.into(),
             listen_addr: "127.0.0.1:8765".parse().unwrap(),
             mcp_path: "/mcp".into(),
             server_name: "mcprun".into(),
+            auth_token: auth_token.map(str::to_string),
             shell: ShellCommand {
                 bin: "/bin/zsh".into(),
                 flag: "-lc".into(),
@@ -243,17 +250,28 @@ mod tests {
         };
 
         let loop_lines = format_startup_diagnostics(
-            &make_cfg("127.0.0.1:8765"),
+            &make_cfg("127.0.0.1:8765", None),
             "127.0.0.1:8765",
             Some("/usr/bin"),
             &logger,
         );
         assert!(!loop_lines.iter().any(|l| l.contains("SECURITY WARNING")));
         assert!(loop_lines.iter().any(|l| l.contains("http://127.0.0.1:8765/mcp")));
+        assert!(loop_lines.iter().any(|l| l.contains("auth=none")));
 
         let pub_lines =
-            format_startup_diagnostics(&make_cfg(""), "0.0.0.0:8765", None, &logger);
+            format_startup_diagnostics(&make_cfg("", None), "0.0.0.0:8765", None, &logger);
         assert!(pub_lines.iter().any(|l| l.contains("SECURITY WARNING")));
         assert!(pub_lines.iter().any(|l| l.contains("http://0.0.0.0:8765/mcp")));
+        assert!(pub_lines.iter().any(|l| l.contains("auth=none")));
+
+        let pub_authed_lines = format_startup_diagnostics(
+            &make_cfg("0.0.0.0:8765", Some("tok-123")),
+            "0.0.0.0:8765",
+            None,
+            &logger,
+        );
+        assert!(!pub_authed_lines.iter().any(|l| l.contains("SECURITY WARNING")));
+        assert!(pub_authed_lines.iter().any(|l| l.contains("auth=bearer")));
     }
 }
