@@ -255,6 +255,12 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     assert_eq!(out["status"], "done");
     assert_eq!(out["exit_code"], 0);
     assert_eq!(out["truncated"], false);
+    assert!(out.get("duration_ms").is_some());
+    assert!(out.get("task_id").is_none(), "compact response should omit task_id on clean exit=0: {out:?}");
+    assert!(out.get("seq").is_none());
+    assert!(out.get("command").is_none());
+    assert!(out.get("cwd").is_none());
+    assert!(out.get("pid").is_none());
     assert!(out.get("agent").is_none());
     assert!(out.get("log_path").is_none());
     let tail = out["output_tail"].as_str().unwrap();
@@ -263,6 +269,56 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let canon_tmp = std::fs::canonicalize(&tmp_dir).unwrap();
     assert!(tail.contains(canon_tmp.to_string_lossy().as_ref()), "tail={tail}");
     let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 1.5 Non-zero exit preserves task_id for follow-up inspection
+    let (_, _, fail_resp) = post_json_str(
+        &app,
+        None,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"echo fail-out; exit 2","wait_sec":5}}}"#,
+    );
+    let (fail_out, is_err) = parse_tool_json(&fail_resp);
+    assert!(!is_err);
+    assert_eq!(fail_out["status"], "failed");
+    assert_eq!(fail_out["exit_code"], 2);
+    assert!(fail_out["task_id"].as_str().unwrap().starts_with("task-"));
+
+    // 1.6 >12 KiB output preserves task_id so get_task_status can fetch untruncated ring buffer output
+    let (_, _, big_resp) = post_json_str(
+        &app,
+        None,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"awk 'BEGIN { for (i=1; i<=500; i++) printf \"row-%04d-abcdefghijklmnopqrstuvwxyz0123456789\\n\", i }'","wait_sec":10,"tail_lines":500}}}"#,
+    );
+    let (big_out, is_err) = parse_tool_json(&big_resp);
+    assert!(!is_err);
+    assert_eq!(big_out["status"], "done");
+    assert_eq!(big_out["truncated"], true);
+    let big_tail = big_out["output_tail"].as_str().unwrap();
+    assert!(big_tail.len() <= 12 * 1024, "len={}", big_tail.len());
+    let big_tid = big_out["task_id"].as_str().unwrap().to_string();
+    let follow_body = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(17)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("get_task_status".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![
+                        ("task_id", JsonValue::Str(big_tid)),
+                        ("tail_lines", JsonValue::Int(500)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (_, _, follow_resp) = post_json_str(&app, None, &follow_body);
+    let (follow_out, is_err) = parse_tool_json(&follow_resp);
+    assert!(!is_err);
+    assert_eq!(follow_out["truncated"], false);
+    assert!(follow_out["output_tail"].as_str().unwrap().len() > 12 * 1024);
 
     // 2. Slow command: wait_sec=0 returns immediately, then get_task_status(wait_sec=5) wakes up early
     let (_, _, resp) = post_json_str(

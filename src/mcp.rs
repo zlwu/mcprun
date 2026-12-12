@@ -1,9 +1,12 @@
-use crate::config::{DEFAULT_WAIT_SEC, TailLines, WaitSec};
+use crate::config::{
+    DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC, TailLines, WaitSec,
+};
 use crate::json::{
     JsonValue, obj_opt_i64, obj_opt_str, obj_opt_u64, obj_opt_usize, obj_req_str,
 };
 use crate::task::{
-    DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, RunCommandInput, TaskManager, TaskStatusFilter,
+    DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, RunCmdResponse, RunCommandInput, TaskManager,
+    TaskStatusFilter,
 };
 use std::sync::Arc;
 
@@ -183,6 +186,9 @@ impl McpDispatcher {
             "get_task_status" => self.call_get_task_status(args),
             "cancel_task" => self.call_cancel_task(args),
             "list_tasks" => self.call_list_tasks(args),
+            "run_command" | "shell_exec" => {
+                (format!("unknown tool: {name} (use run_cmd instead)"), true)
+            }
             other => (format!("unknown tool: {other}"), true),
         }
     }
@@ -193,7 +199,12 @@ impl McpDispatcher {
             Err(e) => return (format!("invalid arguments for run_cmd: {e}"), true),
         };
         match self.tasks.run_command(parsed) {
-            Ok(resp) => (resp.to_json().to_json_string(), false),
+            Ok(resp) => (
+                RunCmdResponse::from_status(resp, DEFAULT_RUN_OUTPUT_MAX_BYTES)
+                    .to_json()
+                    .to_json_string(),
+                false,
+            ),
             Err(e) => (e, true),
         }
     }
@@ -256,7 +267,10 @@ fn parse_run_cmd_args(args: &JsonValue) -> Result<RunCommandInput, String> {
         cwd: obj_opt_str(args, "cwd")?,
         wait_sec: WaitSec::from_opt(obj_opt_i64(args, "wait_sec")?, DEFAULT_WAIT_SEC),
         timeout_sec: obj_opt_u64(args, "timeout_sec")?,
-        tail_lines: TailLines::from_opt(obj_opt_usize(args, "tail_lines")?),
+        tail_lines: TailLines::from_opt_or(
+            obj_opt_usize(args, "tail_lines")?,
+            DEFAULT_RUN_TAIL_LINES,
+        ),
     })
 }
 
@@ -273,14 +287,14 @@ fn parse_list_args(args: &JsonValue) -> Result<(Option<String>, Option<usize>), 
 }
 
 fn build_instructions() -> &'static str {
-    "Host shell execution server outside the client sandbox. Use `run_cmd` to run CLI/shell commands directly on the host machine (fast commands return within wait_sec; slower commands return a task_id for `get_task_status`, `cancel_task`, and `list_tasks`)."
+    "Host shell execution outside the client sandbox. Use `run_cmd` (waits up to wait_sec, default 15s/max 25s; slow tasks return task_id for `get_task_status`, `cancel_task`, `list_tasks`)."
 }
 
 pub const TOOL_DEFINITIONS_JSON: &str = concat!(
-    r#"[{"name":"run_cmd","description":"Run an ordinary CLI/shell command directly on the host machine outside the client sandbox (e.g. git, gh, brew, npm/pip, curl, ssh, open, launchctl, build/test commands, or accessing unconnected directories and host credentials). Returns status, exit_code, and ANSI-cleaned output_tail directly if it completes within wait_sec (default 10s, max 15s); if still running, returns task_id so you can continue polling via get_task_status.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command line to execute on the host (executed via zsh -lc / sh -c)."},"cwd":{"type":"string","description":"Optional working directory path on the host machine."},"wait_sec":{"type":"integer","description":"Seconds to wait synchronously for completion before returning (default 10, max 15). Returns immediately once the command exits.","default":10,"minimum":0,"maximum":15},"timeout_sec":{"type":"integer","description":"Optional total execution timeout in seconds (defaults to server --timeout)."},"tail_lines":{"type":"integer","description":"Number of ANSI-cleaned trailing output lines to return (default 100).","default":100,"minimum":1}},"required":["command"]}},"#,
-    r#"{"name":"get_task_status","description":"Check task status, exit code, and ANSI-cleaned output_tail. Supports long polling via wait_sec (up to 15s; recommended 10s to stay within MCP client timeouts).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"The task_id returned by run_cmd."},"wait_sec":{"type":"integer","description":"Long-poll wait time in seconds (default 0, max 15, recommended 10). Returns early as soon as the task finishes.","default":0,"minimum":0,"maximum":15},"tail_lines":{"type":"integer","description":"Number of ANSI-cleaned trailing output lines to return (default 100).","default":100,"minimum":1}},"required":["task_id"]}},"#,
-    r#"{"name":"cancel_task","description":"Cancel a queued or running task (sends SIGTERM to process group, then SIGKILL after 5s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"The task_id to cancel."}},"required":["task_id"]}},"#,
-    r#"{"name":"list_tasks","description":"List recent or active tasks managed by mcprun, sorted newest first. Useful for tracking parallel commands or recovering task IDs.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"status":{"type":"string","description":"Optional status filter: all, active (queued+running), queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Maximum number of tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}}]"#
+    r#"[{"name":"run_cmd","description":"Run a host shell command outside the client sandbox (git, gh, brew, npm/pip, curl, ssh, build/test). Waits up to wait_sec (default 15s, max 25s); if still running, returns task_id for get_task_status.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command line (zsh -lc / sh -c)."},"cwd":{"type":"string","description":"Optional working directory."},"wait_sec":{"type":"integer","description":"Sync wait seconds before returning (default 15, max 25).","default":15,"minimum":0,"maximum":25},"timeout_sec":{"type":"integer","description":"Optional execution timeout in seconds (defaults to --timeout)."},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 60; output_tail capped at 12KB).","default":60,"minimum":1}},"required":["command"]}},"#,
+    r#"{"name":"get_task_status","description":"Check task status, exit_code, and output_tail. Supports long polling via wait_sec (max 25s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by run_cmd."},"wait_sec":{"type":"integer","description":"Long-poll seconds (default 0, max 25). Returns early when done.","default":0,"minimum":0,"maximum":25},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 100).","default":100,"minimum":1}},"required":["task_id"]}},"#,
+    r#"{"name":"cancel_task","description":"Cancel a queued or running task (SIGTERM then SIGKILL after 5s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID to cancel."}},"required":["task_id"]}},"#,
+    r#"{"name":"list_tasks","description":"List recent or active tasks (newest first).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"status":{"type":"string","description":"Status filter: all, active, queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Max tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}}]"#
 );
 
 #[cfg(test)]
@@ -319,6 +333,11 @@ mod tests {
         assert_eq!(arr[1]["name"], "get_task_status");
         assert_eq!(arr[2]["name"], "cancel_task");
         assert_eq!(arr[3]["name"], "list_tasks");
+        assert_eq!(arr[0]["inputSchema"]["properties"]["wait_sec"]["default"], 15);
+        assert_eq!(arr[0]["inputSchema"]["properties"]["wait_sec"]["maximum"], 25);
+        assert_eq!(arr[0]["inputSchema"]["properties"]["tail_lines"]["default"], 60);
+        assert_eq!(arr[1]["inputSchema"]["properties"]["wait_sec"]["default"], 0);
+        assert_eq!(arr[1]["inputSchema"]["properties"]["wait_sec"]["maximum"], 25);
         for t in arr {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
             assert_eq!(t["annotations"]["destructiveHint"], false);
@@ -358,5 +377,14 @@ mod tests {
 
         let (text, is_err) = d.call_tool("list_tasks", None);
         assert!(!is_err, "expected ok for empty list_tasks: {text}");
+
+        for legacy in ["run_command", "shell_exec"] {
+            let (text, is_err) = d.call_tool(legacy, None);
+            assert!(is_err, "expected error for {legacy}");
+            assert!(
+                text.contains("use run_cmd instead"),
+                "expected migration hint for {legacy}, got {text}"
+            );
+        }
     }
 }

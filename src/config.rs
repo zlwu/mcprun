@@ -8,9 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
 pub const DEFAULT_SERVER_NAME: &str = "mcprun";
-pub const DEFAULT_WAIT_SEC: u64 = 10;
-pub const MAX_WAIT_SEC: u64 = 15;
+pub const DEFAULT_WAIT_SEC: u64 = 15;
+pub const MAX_WAIT_SEC: u64 = 25;
 pub const DEFAULT_TAIL_LINES: usize = 100;
+pub const DEFAULT_RUN_TAIL_LINES: usize = 60;
+pub const DEFAULT_RUN_OUTPUT_MAX_BYTES: usize = 12 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellCommand {
@@ -37,7 +39,11 @@ pub struct TailLines(usize);
 
 impl TailLines {
     pub fn from_opt(raw: Option<usize>) -> Self {
-        Self(raw.filter(|&n| n > 0).unwrap_or(DEFAULT_TAIL_LINES))
+        Self::from_opt_or(raw, DEFAULT_TAIL_LINES)
+    }
+
+    pub fn from_opt_or(raw: Option<usize>, default: usize) -> Self {
+        Self(raw.filter(|&n| n > 0).unwrap_or(default))
     }
 
     pub fn get(self) -> usize {
@@ -630,14 +636,22 @@ mod tests {
 
     #[test]
     fn test_wait_sec_and_tail_lines() {
-        assert_eq!(WaitSec::from_opt(None, 10).as_secs(), 10);
-        assert_eq!(WaitSec::from_opt(Some(-5), 10).as_secs(), 0);
-        assert_eq!(WaitSec::from_opt(Some(99), 10).as_secs(), 15);
-        assert_eq!(WaitSec::from_opt(Some(3), 10).as_secs(), 3);
+        assert_eq!(DEFAULT_WAIT_SEC, 15);
+        assert_eq!(MAX_WAIT_SEC, 25);
+        assert_eq!(DEFAULT_RUN_TAIL_LINES, 60);
+        assert_eq!(DEFAULT_RUN_OUTPUT_MAX_BYTES, 12 * 1024);
+
+        assert_eq!(WaitSec::from_opt(None, DEFAULT_WAIT_SEC).as_secs(), 15);
+        assert_eq!(WaitSec::from_opt(Some(-5), DEFAULT_WAIT_SEC).as_secs(), 0);
+        assert_eq!(WaitSec::from_opt(Some(99), DEFAULT_WAIT_SEC).as_secs(), 25);
+        assert_eq!(WaitSec::from_opt(Some(20), DEFAULT_WAIT_SEC).as_secs(), 20);
 
         assert_eq!(TailLines::from_opt(None).get(), 100);
         assert_eq!(TailLines::from_opt(Some(0)).get(), 100);
         assert_eq!(TailLines::from_opt(Some(25)).get(), 25);
+        assert_eq!(TailLines::from_opt_or(None, DEFAULT_RUN_TAIL_LINES).get(), 60);
+        assert_eq!(TailLines::from_opt_or(Some(0), DEFAULT_RUN_TAIL_LINES).get(), 60);
+        assert_eq!(TailLines::from_opt_or(Some(12), DEFAULT_RUN_TAIL_LINES).get(), 12);
     }
 
     #[test]

@@ -154,6 +154,72 @@ impl TaskStatusResponse {
 }
 
 #[derive(Debug, Clone)]
+pub struct RunCmdResponse {
+    pub status: TaskStatus,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub output_tail: String,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub task_id: Option<String>,
+}
+
+impl RunCmdResponse {
+    /// Builds a compact response for `run_cmd`, keeping `task_id` only when follow-up may be needed.
+    pub fn from_status(resp: TaskStatusResponse, max_bytes: usize) -> Self {
+        let (output_tail, byte_truncated) =
+            crate::ansi::cap_output_bytes(&resp.output_tail, max_bytes);
+        let truncated = resp.truncated || byte_truncated;
+        let duration_ms = resp
+            .record
+            .started_at
+            .zip(resp.record.finished_at)
+            .map(|(s, f)| f.elapsed_since(s).as_millis() as u64);
+        let needs_follow_up = !resp.record.status.is_terminal()
+            || resp.record.exit_code.is_some_and(|c| c != 0)
+            || resp.record.error.is_some()
+            || truncated;
+        Self {
+            status: resp.record.status,
+            exit_code: resp.record.exit_code,
+            duration_ms,
+            output_tail,
+            truncated,
+            error: resp.record.error,
+            task_id: needs_follow_up.then_some(resp.record.task_id),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut pairs = Vec::with_capacity(7);
+        pairs.push((
+            "status".to_string(),
+            JsonValue::Str(self.status.as_str().to_string()),
+        ));
+        if let Some(code) = self.exit_code {
+            pairs.push(("exit_code".to_string(), JsonValue::Int(i64::from(code))));
+        }
+        if let Some(ms) = self.duration_ms {
+            pairs.push(("duration_ms".to_string(), JsonValue::UInt(ms)));
+        }
+        if !self.output_tail.is_empty() {
+            pairs.push((
+                "output_tail".to_string(),
+                JsonValue::Str(self.output_tail.clone()),
+            ));
+        }
+        pairs.push(("truncated".to_string(), JsonValue::Bool(self.truncated)));
+        if let Some(ref err) = self.error {
+            pairs.push(("error".to_string(), JsonValue::Str(err.clone())));
+        }
+        if let Some(ref tid) = self.task_id {
+            pairs.push(("task_id".to_string(), JsonValue::Str(tid.clone())));
+        }
+        JsonValue::Object(pairs)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CancelResponse {
     pub task_id: String,
     pub status: TaskStatus,
@@ -1268,5 +1334,87 @@ mod tests {
             .unwrap();
         assert_eq!(first_after.record.status, TaskStatus::Cancelled);
         assert!(first_after.record.pid.is_some());
+    }
+
+    #[test]
+    fn test_run_cmd_response_compact_and_follow_up_rules() {
+        let t0 = Timestamp::from_unix(1_700_000_000, 0);
+        let t1 = Timestamp::from_unix(1_700_000_001, 250_000_000);
+        let ok_status = TaskStatusResponse {
+            record: TaskRecord {
+                seq: 7,
+                task_id: "task-ok".into(),
+                command: "echo hi".into(),
+                cwd: "/tmp".into(),
+                status: TaskStatus::Done,
+                pid: Some(42),
+                exit_code: Some(0),
+                created_at: t0,
+                started_at: Some(t0),
+                finished_at: Some(t1),
+                error: None,
+            },
+            output_tail: "hi".into(),
+            truncated: false,
+        };
+        let compact = RunCmdResponse::from_status(ok_status, 12 * 1024).to_json();
+        assert_eq!(compact["status"], "done");
+        assert_eq!(compact["exit_code"], 0);
+        assert_eq!(compact["duration_ms"], 1250);
+        assert_eq!(compact["output_tail"], "hi");
+        assert_eq!(compact["truncated"], false);
+        assert!(compact.get("task_id").is_none());
+        assert!(compact.get("seq").is_none());
+        assert!(compact.get("command").is_none());
+        assert!(compact.get("cwd").is_none());
+        assert!(compact.get("pid").is_none());
+
+        // Non-zero exit preserves task_id
+        let fail_status = TaskStatusResponse {
+            record: TaskRecord {
+                seq: 8,
+                task_id: "task-fail".into(),
+                command: "false".into(),
+                cwd: "/tmp".into(),
+                status: TaskStatus::Failed,
+                pid: Some(43),
+                exit_code: Some(2),
+                created_at: t0,
+                started_at: Some(t0),
+                finished_at: Some(t1),
+                error: Some("exit status 2".into()),
+            },
+            output_tail: String::new(),
+            truncated: false,
+        };
+        let fail_json = RunCmdResponse::from_status(fail_status, 12 * 1024).to_json();
+        assert_eq!(fail_json["task_id"], "task-fail");
+        assert_eq!(fail_json["exit_code"], 2);
+        assert_eq!(fail_json["error"], "exit status 2");
+        assert!(fail_json.get("output_tail").is_none());
+
+        // Clean exit_code=0 but >12 KiB output preserves task_id and sets truncated=true
+        let big_out = "x".repeat(16 * 1024);
+        let trunc_status = TaskStatusResponse {
+            record: TaskRecord {
+                seq: 9,
+                task_id: "task-big".into(),
+                command: "big".into(),
+                cwd: "/tmp".into(),
+                status: TaskStatus::Done,
+                pid: Some(44),
+                exit_code: Some(0),
+                created_at: t0,
+                started_at: Some(t0),
+                finished_at: Some(t1),
+                error: None,
+            },
+            output_tail: big_out,
+            truncated: false,
+        };
+        let trunc_json = RunCmdResponse::from_status(trunc_status, 12 * 1024).to_json();
+        assert_eq!(trunc_json["truncated"], true);
+        assert_eq!(trunc_json["task_id"], "task-big");
+        assert!(trunc_json["output_tail"].as_str().unwrap().len() <= 12 * 1024);
     }
 }
