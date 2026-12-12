@@ -119,8 +119,8 @@ impl RingBuffer {
         self.buf.extend(data);
     }
 
-    /// Reads the last `tail_lines` lines after ANSI stripping, dropping a potentially split
-    /// partial first line when the buffer wrapped and more lines follow.
+    /// Reads up to `tail_lines` lines after ANSI stripping, dropping a potentially split
+    /// partial first line when the buffer wrapped and summarizing head+tail when `tail_lines >= 20`.
     pub fn read_tail(&self, tail_lines: usize) -> (String, bool) {
         if self.buf.is_empty() {
             return (String::new(), self.truncated);
@@ -140,9 +140,68 @@ impl RingBuffer {
         }
         let limit = tail_lines.max(1);
         let lines: Vec<&str> = trimmed.split('\n').collect();
-        let start = lines.len().saturating_sub(limit);
-        (lines[start..].join("\n"), self.truncated)
+        let truncated = self.truncated || lines.len() > limit;
+        (summarize_lines(&lines, limit), truncated)
     }
+}
+
+fn summarize_lines(lines: &[&str], limit: usize) -> String {
+    if lines.len() <= limit {
+        return lines.join("\n");
+    }
+    if limit < 20 {
+        return lines[lines.len() - limit..].join("\n");
+    }
+    let head_count = limit / 4;
+    let tail_count = limit - head_count;
+    let omitted = lines.len() - limit;
+    let mut out = Vec::with_capacity(limit + 1);
+    out.extend_from_slice(&lines[..head_count]);
+    let marker = format!("... [omitted {omitted} lines] ...");
+    out.push(&marker);
+    out.extend_from_slice(&lines[lines.len() - tail_count..]);
+    out.join("\n")
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Bounds `s` to roughly `max_bytes`, preserving head + tail on UTF-8 char boundaries.
+pub fn cap_output_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    const MARKER_RESERVE: usize = 64;
+    if max_bytes <= MARKER_RESERVE + 16 {
+        let end = floor_char_boundary(s, max_bytes);
+        return (s[..end].to_string(), true);
+    }
+    let budget = max_bytes - MARKER_RESERVE;
+    let head_end = floor_char_boundary(s, budget / 4);
+    let tail_start = ceil_char_boundary(s, s.len().saturating_sub(budget - head_end));
+    if head_end >= tail_start {
+        return (s.to_string(), false);
+    }
+    let omitted = tail_start - head_end;
+    let out = format!(
+        "{}\n... [truncated {omitted} bytes] ...\n{}",
+        &s[..head_end],
+        &s[tail_start..]
+    );
+    (out, true)
 }
 
 /// TTY-aware terminal styling for restrained stderr diagnostics.
@@ -360,5 +419,63 @@ mod tests {
         assert_eq!(format_duration_brief(Duration::from_secs(127)), "2m07.0s");
         assert_eq!(short_preview("a   b\nc", 10), "a b c");
         assert_eq!(short_preview("abcdef", 3), "abc...");
+    }
+
+    #[test]
+    fn test_ring_buffer_head_tail_summary_and_small_limit() {
+        // >= 20 limit: preserves 1/4 head + omission marker + 3/4 tail
+        let mut rb = RingBuffer::new(4096);
+        for i in 1..=50 {
+            rb.push(format!("line-{i:02}\n").as_bytes());
+        }
+        let (summary, trunc) = rb.read_tail(20);
+        assert!(trunc);
+        let lines: Vec<&str> = summary.lines().collect();
+        assert_eq!(lines.len(), 21);
+        assert_eq!(lines[0], "line-01");
+        assert_eq!(lines[4], "line-05");
+        assert_eq!(lines[5], "... [omitted 30 lines] ...");
+        assert_eq!(lines[6], "line-36");
+        assert_eq!(lines[20], "line-50");
+
+        // < 20 limit: keeps only trailing lines without omission marker
+        let mut rb_small = RingBuffer::new(4096);
+        for i in 1..=30 {
+            rb_small.push(format!("l{i}\n").as_bytes());
+        }
+        let (tail, trunc_small) = rb_small.read_tail(5);
+        assert!(trunc_small);
+        assert_eq!(tail, "l26\nl27\nl28\nl29\nl30");
+
+        // <= limit and no buffer wrap: untouched and truncated=false
+        let mut rb_fit = RingBuffer::new(4096);
+        rb_fit.push(b"a\nb\nc\n");
+        let (fit, trunc_fit) = rb_fit.read_tail(20);
+        assert!(!trunc_fit);
+        assert_eq!(fit, "a\nb\nc");
+    }
+
+    #[test]
+    fn test_cap_output_bytes_utf8_and_small_bounds() {
+        assert_eq!(cap_output_bytes("hello", 0), ("hello".to_string(), false));
+        assert_eq!(cap_output_bytes("hello", 100), ("hello".to_string(), false));
+
+        // Multi-byte UTF-8 (Chinese + emoji) capped cleanly on char boundaries
+        let chunk = "中文日志😀1234567890\n";
+        let big = format!("HEAD-START-{}-TAIL-END", chunk.repeat(800));
+        let (capped, trunc) = cap_output_bytes(&big, 12 * 1024);
+        assert!(trunc);
+        assert!(capped.len() <= 12 * 1024, "len={}", capped.len());
+        assert!(capped.starts_with("HEAD-START-"));
+        assert!(capped.ends_with("-TAIL-END"));
+        assert!(capped.contains("... [truncated "));
+        assert!(capped.contains(" bytes] ..."));
+
+        // Small max_bytes (<= MARKER_RESERVE + 16 = 80) truncates prefix safely on UTF-8 boundary
+        let utf8_prefix = "你好世界🚀abcdef";
+        let (small, small_trunc) = cap_output_bytes(utf8_prefix, 10);
+        assert!(small_trunc);
+        assert!(small.len() <= 10);
+        assert_eq!(small, "你好世");
     }
 }
