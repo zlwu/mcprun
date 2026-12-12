@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, serve_connection};
 use crate::mcp::McpDispatcher;
-use crate::sync::{PollOutcome, ShutdownSignal, poll_fd_or_wake};
+use crate::sync::{PollOutcome, ShutdownSignal, WaitGroup, poll_fd_or_wake};
 use crate::task::{TaskConfig, TaskManager};
 use crate::time::Timestamp;
 use std::net::TcpListener;
@@ -177,7 +177,8 @@ pub fn run_server_with_listener(
         logger,
     );
 
-    let accept_res = accept_loop(&listener, &state, &shutdown);
+    let conns = WaitGroup::new();
+    let accept_res = accept_loop(&listener, &state, &shutdown, &conns);
     drop(listener);
 
     logger.log(&format!(
@@ -189,6 +190,7 @@ pub fn run_server_with_listener(
     shutdown.trigger();
     let _ = maint_handle.join();
     tasks.cancel_all_active(Duration::from_secs(6));
+    conns.wait_timeout(Duration::from_secs(5));
     accept_res
 }
 
@@ -196,24 +198,29 @@ fn accept_loop(
     listener: &TcpListener,
     state: &Arc<AppState>,
     shutdown: &ShutdownSignal,
+    conns: &WaitGroup,
 ) -> Result<(), String> {
     loop {
         match poll_fd_or_wake(listener.as_raw_fd(), shutdown.wake_fd(), -1) {
             PollOutcome::Woken => return Ok(()),
-            PollOutcome::Ready => accept_pending_connections(listener, state),
+            PollOutcome::Ready => accept_pending_connections(listener, state, conns),
             PollOutcome::PeerClosed | PollOutcome::Timeout => {}
             PollOutcome::Error(e) => return Err(format!("http server error: {e}")),
         }
     }
 }
 
-fn accept_pending_connections(listener: &TcpListener, state: &Arc<AppState>) {
+fn accept_pending_connections(listener: &TcpListener, state: &Arc<AppState>, conns: &WaitGroup) {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let st = Arc::clone(state);
-                std::thread::spawn(move || serve_connection(stream, st));
+                let guard = conns.track();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    serve_connection(stream, st);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(_) => break,

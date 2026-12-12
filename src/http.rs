@@ -823,7 +823,8 @@ fn dispatch_conn_request(
         return if keep_alive { ConnStep::Continue } else { ConnStep::Close };
     }
     let resp = handle_http_request(state, req);
-    if write_http_response(reader.get_mut(), &resp, keep_alive).is_ok() && keep_alive {
+    let keep = keep_alive && !state.shutdown.is_triggered();
+    if write_http_response(reader.get_mut(), &resp, keep).is_ok() && keep {
         ConnStep::Continue
     } else {
         ConnStep::Close

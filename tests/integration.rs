@@ -943,3 +943,88 @@ fn test_bearer_auth_mcp_and_tcp_sse() {
     shutdown.trigger();
     assert!(srv_handle.join().unwrap().is_ok());
 }
+
+#[test]
+fn test_graceful_shutdown_drains_inflight_http_and_sse() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = ServerConfig {
+        configured_addr: addr.to_string(),
+        listen_addr: addr,
+        mcp_path: "/mcp".into(),
+        server_name: "mcprun".into(),
+        auth_token: None,
+        shell: ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        },
+        default_timeout_sec: 30,
+        max_concurrent: 2,
+        max_tasks: 20,
+        task_ttl: Duration::from_secs(60),
+        idle_timeout: None,
+        filter: CommandFilter::new(false, &[]).unwrap(),
+        verbose: false,
+    };
+    let shutdown = ShutdownSignal::new().unwrap();
+    let srv_shutdown = shutdown.clone();
+    let srv_handle = std::thread::spawn(move || {
+        run_server_with_listener(
+            cfg,
+            listener,
+            srv_shutdown,
+            Duration::from_secs(30),
+            Logger::disabled(),
+        )
+    });
+
+    // 1. Open SSE stream and wait until connected
+    let mut sse = TcpStream::connect(addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sse.write_all(b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n")
+        .unwrap();
+    let mut sse_head = String::new();
+    let mut buf = [0u8; 1024];
+    while !sse_head.contains(": connected\n\n") {
+        let n = sse.read(&mut buf).unwrap();
+        assert!(n > 0, "unexpected SSE EOF before connected");
+        sse_head.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+
+    // 2. Start an in-flight keep-alive POST /mcp running a slow command
+    let post_handle = std::thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 10","wait_sec":10}}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        String::from_utf8_lossy(&resp).into_owned()
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    shutdown.trigger();
+
+    let post_resp = post_handle.join().unwrap();
+    assert!(
+        post_resp.contains("200 OK") && post_resp.contains("cancelled"),
+        "expected flushed 200 OK cancelled response, got:\n{post_resp}"
+    );
+    assert!(
+        post_resp.contains("Connection: close"),
+        "expected Connection: close on draining response, got:\n{post_resp}"
+    );
+
+    // SSE stream closes cleanly after shutdown
+    let mut sse_rest = Vec::new();
+    sse.read_to_end(&mut sse_rest).unwrap();
+
+    assert!(srv_handle.join().unwrap().is_ok());
+}

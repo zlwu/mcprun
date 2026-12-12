@@ -1,6 +1,6 @@
 use std::os::unix::io::RawFd;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct ShutdownInner {
     state: Mutex<bool>,
@@ -58,19 +58,60 @@ impl ShutdownSignal {
     }
 
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut guard = self.inner.state.lock().unwrap();
-        while !*guard {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (g, res) = self.inner.cvar.wait_timeout(guard, rem).unwrap();
-            guard = g;
-            if res.timed_out() {
-                break;
-            }
-        }
+        let guard = self.inner.state.lock().unwrap();
+        let (guard, _) = self
+            .inner
+            .cvar
+            .wait_timeout_while(guard, timeout, |fired| !*fired)
+            .unwrap();
         *guard
+    }
+}
+
+/// Reference-counted active-task tracker used to drain connection threads on shutdown.
+#[derive(Clone, Default)]
+pub struct WaitGroup {
+    inner: Arc<(Mutex<usize>, Condvar)>,
+}
+
+pub struct WaitGuard {
+    inner: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inner;
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+impl WaitGroup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn track(&self) -> WaitGuard {
+        *self.inner.0.lock().unwrap() += 1;
+        WaitGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        *self.inner.0.lock().unwrap()
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |c| *c > 0)
+            .unwrap();
+        *guard == 0
     }
 }
 
@@ -302,5 +343,28 @@ mod tests {
         unsafe {
             libc::close(fds[0]);
         }
+    }
+
+    #[test]
+    fn test_wait_group_track_and_timeout() {
+        let wg = WaitGroup::new();
+        assert_eq!(wg.count(), 0);
+        assert!(wg.wait_timeout(Duration::from_millis(10)));
+
+        let g1 = wg.track();
+        let g2 = wg.track();
+        assert_eq!(wg.count(), 2);
+        assert!(!wg.wait_timeout(Duration::from_millis(15)));
+
+        drop(g1);
+        assert_eq!(wg.count(), 1);
+
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(g2);
+        });
+        assert!(wg.wait_timeout(Duration::from_secs(2)));
+        assert_eq!(wg.count(), 0);
+        handle.join().unwrap();
     }
 }
