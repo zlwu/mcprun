@@ -1416,5 +1416,26 @@ mod tests {
         assert_eq!(trunc_json["truncated"], true);
         assert_eq!(trunc_json["task_id"], "task-big");
         assert!(trunc_json["output_tail"].as_str().unwrap().len() <= 12 * 1024);
+
+        // Error with exit_code=0 still preserves task_id
+        let err_zero_status = TaskStatusResponse {
+            record: TaskRecord {
+                seq: 10,
+                task_id: "task-err0".into(),
+                command: "cmd".into(),
+                cwd: "/tmp".into(),
+                status: TaskStatus::Done,
+                pid: Some(45),
+                exit_code: Some(0),
+                created_at: t0,
+                started_at: Some(t0),
+                finished_at: Some(t1),
+                error: Some("warning".into()),
+            },
+            output_tail: String::new(),
+            truncated: false,
+        };
+        let err_zero_json = RunCmdResponse::from_status(err_zero_status, 12 * 1024).to_json();
+        assert_eq!(err_zero_json["task_id"], "task-err0");
     }
 }

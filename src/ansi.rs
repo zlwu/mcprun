@@ -192,9 +192,6 @@ pub fn cap_output_bytes(s: &str, max_bytes: usize) -> (String, bool) {
     let budget = max_bytes - MARKER_RESERVE;
     let head_end = floor_char_boundary(s, budget / 4);
     let tail_start = ceil_char_boundary(s, s.len().saturating_sub(budget - head_end));
-    if head_end >= tail_start {
-        return (s.to_string(), false);
-    }
     let omitted = tail_start - head_end;
     let out = format!(
         "{}\n... [truncated {omitted} bytes] ...\n{}",
@@ -447,17 +444,21 @@ mod tests {
         assert!(trunc_small);
         assert_eq!(tail, "l26\nl27\nl28\nl29\nl30");
 
-        // <= limit and no buffer wrap: untouched and truncated=false
+        // <= limit and no buffer wrap: untouched and truncated=false (including exact equality at 20)
         let mut rb_fit = RingBuffer::new(4096);
-        rb_fit.push(b"a\nb\nc\n");
+        for i in 1..=20 {
+            rb_fit.push(format!("f{i}\n").as_bytes());
+        }
         let (fit, trunc_fit) = rb_fit.read_tail(20);
         assert!(!trunc_fit);
-        assert_eq!(fit, "a\nb\nc");
+        assert!(!fit.contains("omitted"));
+        assert_eq!(fit.lines().count(), 20);
     }
 
     #[test]
     fn test_cap_output_bytes_utf8_and_small_bounds() {
         assert_eq!(cap_output_bytes("hello", 0), ("hello".to_string(), false));
+        assert_eq!(cap_output_bytes("hello", 5), ("hello".to_string(), false));
         assert_eq!(cap_output_bytes("hello", 100), ("hello".to_string(), false));
 
         // Multi-byte UTF-8 (Chinese + emoji) capped cleanly on char boundaries
@@ -471,7 +472,25 @@ mod tests {
         assert!(capped.contains("... [truncated "));
         assert!(capped.contains(" bytes] ..."));
 
-        // Small max_bytes (<= MARKER_RESERVE + 16 = 80) truncates prefix safely on UTF-8 boundary
+        // Exact tail_start mid-UTF-8 advance (ceil_char_boundary) and exact omitted count
+        let cjk = "中".repeat(40);
+        let (cjk_capped, cjk_trunc) = cap_output_bytes(&cjk, 86);
+        assert!(cjk_trunc);
+        assert_eq!(
+            cjk_capped,
+            format!("中\n... [truncated 99 bytes] ...\n{}", "中".repeat(6))
+        );
+
+        // Boundary between prefix-only (<= 80) and head+tail (> 80)
+        let hundred = "x".repeat(100);
+        let (at_80, t80) = cap_output_bytes(&hundred, 80);
+        assert!(t80);
+        assert_eq!(at_80, "x".repeat(80));
+        let (at_81, t81) = cap_output_bytes(&hundred, 81);
+        assert!(t81);
+        assert!(at_81.contains("... [truncated "));
+
+        // Small max_bytes truncates prefix safely on UTF-8 boundary
         let utf8_prefix = "你好世界🚀abcdef";
         let (small, small_trunc) = cap_output_bytes(utf8_prefix, 10);
         assert!(small_trunc);
