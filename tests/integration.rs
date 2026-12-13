@@ -1,5 +1,5 @@
 use mcprun::ansi::Logger;
-use mcprun::config::{ServerConfig, ShellCommand};
+use mcprun::config::{ServerConfig, ShellCommand, resolve_shell};
 use mcprun::http::{
     AppState, DEFAULT_SESSION_TTL, HttpRequest, HttpResponse, SessionStore, handle_http_request,
 };
@@ -14,17 +14,15 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn test_app_with_options(
+fn test_app_with_shell(
     server_name: &str,
     verbose: bool,
     auth_token: Option<&str>,
+    shell: ShellCommand,
 ) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
     let filter = CommandFilter::new(false, &[]).unwrap();
     let tasks = Arc::new(TaskManager::new(TaskConfig {
-        shell: ShellCommand {
-            bin: "/bin/sh".to_string(),
-            flag: "-c".to_string(),
-        },
+        shell,
         default_timeout_sec: 30,
         max_concurrent: 4,
         max_tasks: 200,
@@ -50,6 +48,22 @@ fn test_app_with_options(
         verbose,
     });
     (state, tasks, shutdown)
+}
+
+fn test_app_with_options(
+    server_name: &str,
+    verbose: bool,
+    auth_token: Option<&str>,
+) -> (Arc<AppState>, Arc<TaskManager>, ShutdownSignal) {
+    test_app_with_shell(
+        server_name,
+        verbose,
+        auth_token,
+        ShellCommand {
+            bin: "/bin/sh".to_string(),
+            flag: "-c".to_string(),
+        },
+    )
 }
 
 fn test_app_with_verbose(
@@ -1027,4 +1041,73 @@ fn test_graceful_shutdown_drains_inflight_http_and_sse() {
     sse.read_to_end(&mut sse_rest).unwrap();
 
     assert!(srv_handle.join().unwrap().is_ok());
+}
+
+#[test]
+fn test_default_bash_schema_instructions_and_multiline_script() {
+    let shell = resolve_shell(None);
+    if !shell.is_bash() {
+        return;
+    }
+    let (app, _tasks, _tx) = test_app_with_shell("mcprun", false, None, shell);
+
+    let (status, sid, init_body) = post_json_str(
+        &app,
+        None,
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}"#,
+    );
+    assert_eq!(status, 200);
+    let sid = sid.unwrap();
+    assert_eq!(
+        init_body["result"]["instructions"],
+        "Host shell command execution outside the client sandbox."
+    );
+
+    let (status, _, list_body) = post_json_str(
+        &app,
+        Some(&sid),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+    );
+    assert_eq!(status, 200);
+    let tools = list_body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["name"], "run_cmd");
+    let tool_desc = tools[0]["description"].as_str().unwrap();
+    assert!(tool_desc.contains("bash -lc (3.2+)"));
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["command"]["description"],
+        "Command or script."
+    );
+
+    let script = "set -euo pipefail\narr=(alpha beta)\nif [[ \"${arr[1]}\" == \"beta\" ]]; then\n  echo \"bash-ok:${#arr[@]}\"\nfi";
+    let call_req = JsonValue::object(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", JsonValue::Int(3)),
+        ("method", JsonValue::Str("tools/call".into())),
+        (
+            "params",
+            JsonValue::object(vec![
+                ("name", JsonValue::Str("run_cmd".into())),
+                (
+                    "arguments",
+                    JsonValue::object(vec![
+                        ("command", JsonValue::Str(script.into())),
+                        ("wait_sec", JsonValue::Int(10)),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+    .to_json_string();
+    let (status, _, call_body) = post_json_str(&app, Some(&sid), &call_req);
+    assert_eq!(status, 200);
+    let (payload, is_err) = parse_tool_json(&call_body);
+    assert!(!is_err, "unexpected tool error: {payload:?}");
+    assert_eq!(payload["status"], "done");
+    assert_eq!(payload["exit_code"], 0);
+    assert!(
+        payload["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("bash-ok:2")
+    );
 }

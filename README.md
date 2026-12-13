@@ -63,7 +63,7 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 | `--path <PATH>` | `MCPRUN_PATH` | `/mcp` | MCP HTTP endpoint path. |
 | `--name <NAME>` | `MCPRUN_NAME` | `mcprun` | Server `name` and `title` in `initialize`. |
 | `--token <TOKEN>` | `MCPRUN_TOKEN` | — | Optional Bearer auth token for `/mcp` (`OPTIONS` and `/health` exempt). |
-| `--shell <SHELL>` | `MCPRUN_SHELL` | `/bin/zsh -lc` (fallback `/bin/sh -c`) | Shell binary override. |
+| `--shell <SHELL>` | `MCPRUN_SHELL` | `bash -lc` (Homebrew / `/bin/bash` / `/usr/bin/bash`, fallback `/bin/sh -c`) | Shell binary override. |
 | `--timeout <SEC>` | `MCPRUN_TIMEOUT` | `300` | Default per-command timeout in seconds. |
 | `--max-concurrent <N>` | `MCPRUN_MAX_CONCURRENT` | `8` | Global concurrent command limit. |
 | `--max-tasks <N>` | `MCPRUN_MAX_TASKS` | `200` | Max terminal tasks retained in memory. |

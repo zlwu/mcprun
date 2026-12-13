@@ -20,6 +20,13 @@ pub struct ShellCommand {
     pub flag: String,
 }
 
+impl ShellCommand {
+    /// Returns true if the resolved shell binary is bash.
+    pub fn is_bash(&self) -> bool {
+        shell_basename(&self.bin).ends_with("bash")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitSec(u64);
 
@@ -578,13 +585,24 @@ pub fn format_mcp_endpoint_url(listen_addr: &str, mcp_path: &str) -> String {
     }
 }
 
-/// Chooses `-lc` for zsh/bash and `-c` for POSIX sh or other shells.
-pub fn shell_flag_for(shell_path: &str) -> &'static str {
-    let base = Path::new(shell_path)
+const DEFAULT_BASH_CANDIDATES: &[&str] = &[
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    "/bin/bash",
+    "/usr/bin/bash",
+];
+
+fn shell_basename(shell_path: &str) -> String {
+    Path::new(shell_path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(shell_path)
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Chooses `-lc` for zsh/bash and `-c` for POSIX sh or other shells.
+pub fn shell_flag_for(shell_path: &str) -> &'static str {
+    let base = shell_basename(shell_path);
     if base.ends_with("zsh") || base.ends_with("bash") {
         "-lc"
     } else {
@@ -594,17 +612,24 @@ pub fn shell_flag_for(shell_path: &str) -> &'static str {
 
 /// Resolves the shell binary and its command-execution flag.
 pub fn resolve_shell(override_shell: Option<&str>) -> ShellCommand {
+    resolve_shell_with(override_shell, |p| p.exists())
+}
+
+fn resolve_shell_with<F: Fn(&Path) -> bool>(
+    override_shell: Option<&str>,
+    exists: F,
+) -> ShellCommand {
     if let Some(raw) = override_shell.map(str::trim).filter(|s| !s.is_empty()) {
         return ShellCommand {
             bin: raw.to_string(),
             flag: shell_flag_for(raw).to_string(),
         };
     }
-    let default_bin = if Path::new("/bin/zsh").exists() {
-        "/bin/zsh"
-    } else {
-        "/bin/sh"
-    };
+    let default_bin = DEFAULT_BASH_CANDIDATES
+        .iter()
+        .copied()
+        .find(|candidate| exists(Path::new(candidate)))
+        .unwrap_or("/bin/sh");
     ShellCommand {
         bin: default_bin.to_string(),
         flag: shell_flag_for(default_bin).to_string(),
@@ -782,6 +807,69 @@ mod tests {
         );
         let default_sh = resolve_shell(Some("   "));
         assert!(!default_sh.bin.is_empty());
+
+        assert!(ShellCommand { bin: "/opt/homebrew/bin/bash".into(), flag: "-lc".into() }.is_bash());
+        assert!(ShellCommand { bin: "/usr/local/bin/bash".into(), flag: "-lc".into() }.is_bash());
+        assert!(ShellCommand { bin: "/bin/bash".into(), flag: "-lc".into() }.is_bash());
+        assert!(ShellCommand { bin: "/usr/bin/bash".into(), flag: "-lc".into() }.is_bash());
+        assert!(!ShellCommand { bin: "/bin/zsh".into(), flag: "-lc".into() }.is_bash());
+        assert!(!ShellCommand { bin: "/bin/sh".into(), flag: "-c".into() }.is_bash());
+
+        assert_eq!(
+            resolve_shell_with(None, |p| matches!(
+                p.to_str(),
+                Some("/opt/homebrew/bin/bash" | "/bin/bash")
+            )),
+            ShellCommand {
+                bin: "/opt/homebrew/bin/bash".into(),
+                flag: "-lc".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(None, |p| matches!(
+                p.to_str(),
+                Some("/usr/local/bin/bash" | "/bin/bash")
+            )),
+            ShellCommand {
+                bin: "/usr/local/bin/bash".into(),
+                flag: "-lc".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(None, |p| p == Path::new("/bin/bash")),
+            ShellCommand {
+                bin: "/bin/bash".into(),
+                flag: "-lc".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(None, |p| p == Path::new("/usr/bin/bash")),
+            ShellCommand {
+                bin: "/usr/bin/bash".into(),
+                flag: "-lc".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(None, |_| false),
+            ShellCommand {
+                bin: "/bin/sh".into(),
+                flag: "-c".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(Some("/bin/zsh"), |_| true),
+            ShellCommand {
+                bin: "/bin/zsh".into(),
+                flag: "-lc".into()
+            }
+        );
+        assert_eq!(
+            resolve_shell_with(Some("/bin/sh"), |_| true),
+            ShellCommand {
+                bin: "/bin/sh".into(),
+                flag: "-c".into()
+            }
+        );
 
         let cli = Cli::parse_from_slice(&["--path", "api", "--name", "  ", "--idle-timeout", "5m"]).unwrap();
         let cfg = ServerConfig::from_cli(cli).unwrap();

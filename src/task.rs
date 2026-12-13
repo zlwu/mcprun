@@ -508,6 +508,10 @@ impl TaskManager {
         }
     }
 
+    pub fn shell(&self) -> &ShellCommand {
+        &self.shell
+    }
+
     pub fn touch_activity(&self) {
         let elapsed_ms = self.started_instant.elapsed().as_millis() as u64;
         self.last_activity_ms.store(elapsed_ms, Ordering::Relaxed);

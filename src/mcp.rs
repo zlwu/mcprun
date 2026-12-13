@@ -1,8 +1,10 @@
 use crate::config::{
-    DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC, TailLines, WaitSec,
+    DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC, ShellCommand,
+    TailLines, WaitSec,
 };
 use crate::json::{
     JsonValue, obj_opt_i64, obj_opt_str, obj_opt_u64, obj_opt_usize, obj_req_str,
+    write_escaped_str,
 };
 use crate::task::{
     DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, RunCmdResponse, RunCommandInput, TaskManager,
@@ -94,11 +96,17 @@ fn rpc_result(id: Option<JsonValue>, result: JsonValue) -> JsonValue {
 pub struct McpDispatcher {
     tasks: Arc<TaskManager>,
     server_name: String,
+    tools_json: String,
 }
 
 impl McpDispatcher {
     pub fn new(tasks: Arc<TaskManager>, server_name: String) -> Self {
-        Self { tasks, server_name }
+        let tools_json = build_tool_definitions_json(tasks.shell());
+        Self {
+            tasks,
+            server_name,
+            tools_json,
+        }
     }
 
     pub fn handle_request(&self, msg: JsonRpcMessage) -> JsonValue {
@@ -111,10 +119,7 @@ impl McpDispatcher {
             "ping" => rpc_result(msg.id, JsonValue::object(vec![])),
             "tools/list" => rpc_result(
                 msg.id,
-                JsonValue::object(vec![(
-                    "tools",
-                    JsonValue::Raw(TOOL_DEFINITIONS_JSON.to_string()),
-                )]),
+                JsonValue::object(vec![("tools", JsonValue::Raw(self.tools_json.clone()))]),
             ),
             "tools/call" => self.handle_tools_call(msg.id, msg.params),
             other => rpc_error(msg.id, -32601, format!("method not found: {other}")),
@@ -150,7 +155,7 @@ impl McpDispatcher {
                 ),
                 (
                     "instructions",
-                    JsonValue::Str(build_instructions().to_string()),
+                    JsonValue::Str(INSTRUCTIONS.to_string()),
                 ),
             ]),
         )
@@ -286,16 +291,40 @@ fn parse_list_args(args: &JsonValue) -> Result<(Option<String>, Option<usize>), 
     Ok((obj_opt_str(args, "status")?, obj_opt_usize(args, "limit")?))
 }
 
-fn build_instructions() -> &'static str {
-    "Host shell execution outside the client sandbox. Use `run_cmd` (waits up to wait_sec, default 15s/max 25s; slow tasks return task_id for `get_task_status`, `cancel_task`, `list_tasks`)."
+const INSTRUCTIONS: &str = "Host shell command execution outside the client sandbox.";
+
+fn run_cmd_description(shell: &ShellCommand) -> String {
+    if shell.is_bash() {
+        format!(
+            "Run a host bash {} (3.2+) command/script outside the sandbox (git, gh, brew, npm/pip, curl, ssh, build/test). Returns task_id if still running.",
+            shell.flag
+        )
+    } else {
+        format!(
+            "Run a host {} {} command outside the sandbox (git, gh, brew, npm/pip, curl, ssh, build/test). Returns task_id if still running.",
+            shell.bin, shell.flag
+        )
+    }
 }
 
-pub const TOOL_DEFINITIONS_JSON: &str = concat!(
-    r#"[{"name":"run_cmd","description":"Run a host shell command outside the client sandbox (git, gh, brew, npm/pip, curl, ssh, build/test). Waits up to wait_sec (default 15s, max 25s); if still running, returns task_id for get_task_status.","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Shell command line (zsh -lc / sh -c)."},"cwd":{"type":"string","description":"Optional working directory."},"wait_sec":{"type":"integer","description":"Sync wait seconds before returning (default 15, max 25).","default":15,"minimum":0,"maximum":25},"timeout_sec":{"type":"integer","description":"Optional execution timeout in seconds (defaults to --timeout)."},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 60; output_tail capped at 12KB).","default":60,"minimum":1}},"required":["command"]}},"#,
+const TOOL_DEFINITIONS_PREFIX: &str = r#"[{"name":"run_cmd","description":"#;
+
+const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
+    r#","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Command or script."},"cwd":{"type":"string","description":"Optional working directory."},"wait_sec":{"type":"integer","description":"Sync wait seconds before returning (default 15, max 25).","default":15,"minimum":0,"maximum":25},"timeout_sec":{"type":"integer","description":"Optional execution timeout in seconds (defaults to --timeout)."},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 60; output_tail capped at 12KB).","default":60,"minimum":1}},"required":["command"]}},"#,
     r#"{"name":"get_task_status","description":"Check task status, exit_code, and output_tail. Supports long polling via wait_sec (max 25s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by run_cmd."},"wait_sec":{"type":"integer","description":"Long-poll seconds (default 0, max 25). Returns early when done.","default":0,"minimum":0,"maximum":25},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 100).","default":100,"minimum":1}},"required":["task_id"]}},"#,
     r#"{"name":"cancel_task","description":"Cancel a queued or running task (SIGTERM then SIGKILL after 5s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID to cancel."}},"required":["task_id"]}},"#,
     r#"{"name":"list_tasks","description":"List recent or active tasks (newest first).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"status":{"type":"string","description":"Status filter: all, active, queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Max tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}}]"#
 );
+
+pub fn build_tool_definitions_json(shell: &ShellCommand) -> String {
+    let desc = run_cmd_description(shell);
+    let mut out =
+        String::with_capacity(TOOL_DEFINITIONS_PREFIX.len() + TOOL_DEFINITIONS_SUFFIX.len() + desc.len() + 16);
+    out.push_str(TOOL_DEFINITIONS_PREFIX);
+    write_escaped_str(&mut out, &desc);
+    out.push_str(TOOL_DEFINITIONS_SUFFIX);
+    out
+}
 
 #[cfg(test)]
 mod tests {
@@ -326,7 +355,11 @@ mod tests {
 
     #[test]
     fn test_tool_definitions_json_valid() {
-        let parsed = parse_json(TOOL_DEFINITIONS_JSON.as_bytes()).unwrap();
+        let bash_shell = ShellCommand {
+            bin: "/bin/bash".into(),
+            flag: "-lc".into(),
+        };
+        let parsed = parse_json(build_tool_definitions_json(&bash_shell).as_bytes()).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 4);
         assert_eq!(arr[0]["name"], "run_cmd");
@@ -342,6 +375,34 @@ mod tests {
             assert_eq!(t["annotations"]["readOnlyHint"], true);
             assert_eq!(t["annotations"]["destructiveHint"], false);
         }
+        let bash_tool_desc = arr[0]["description"].as_str().unwrap();
+        assert!(bash_tool_desc.contains("bash -lc (3.2+)"));
+        assert_eq!(
+            arr[0]["inputSchema"]["properties"]["command"]["description"],
+            "Command or script."
+        );
+
+        let sh_shell = ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        };
+        let sh_parsed = parse_json(build_tool_definitions_json(&sh_shell).as_bytes()).unwrap();
+        let sh_tool_desc = sh_parsed.as_array().unwrap()[0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(sh_tool_desc.contains("/bin/sh -c"));
+        assert!(!sh_tool_desc.contains("bash"));
+
+        let weird_shell = ShellCommand {
+            bin: r#"/opt/my "custom"\shell"#.into(),
+            flag: "-c".into(),
+        };
+        let weird_parsed =
+            parse_json(build_tool_definitions_json(&weird_shell).as_bytes()).unwrap();
+        let weird_tool_desc = weird_parsed.as_array().unwrap()[0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(weird_tool_desc.contains(r#"/opt/my "custom"\shell -c"#));
     }
 
     #[test]
