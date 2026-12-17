@@ -62,6 +62,8 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 | `--addr <ADDR>` | `MCPRUN_ADDR` | `127.0.0.1:8765` | HTTP listen address. |
 | `--path <PATH>` | `MCPRUN_PATH` | `/mcp` | MCP HTTP endpoint path. |
 | `--name <NAME>` | `MCPRUN_NAME` | `mcprun` | Server `name` and `title` in `initialize`. |
+| `--instructions <TEXT>` | `MCPRUN_INSTRUCTIONS` | Built-in default | Override MCP server `instructions` in `initialize`. |
+| `--append-instructions <TEXT>` | `MCPRUN_APPEND_INSTRUCTIONS` | — | Append to MCP server `instructions` (repeatable on CLI). |
 | `--token <TOKEN>` | `MCPRUN_TOKEN` | — | Optional Bearer auth token for `/mcp` (`OPTIONS` and `/health` exempt). |
 | `--shell <SHELL>` | `MCPRUN_SHELL` | `bash -lc` (Homebrew / `/bin/bash` / `/usr/bin/bash`, fallback `/bin/sh -c`) | Shell binary override. |
 | `--timeout <SEC>` | `MCPRUN_TIMEOUT` | `300` | Default per-command timeout in seconds. |

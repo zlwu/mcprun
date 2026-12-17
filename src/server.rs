@@ -1,6 +1,7 @@
-use crate::ansi::Logger;
+use crate::ansi::{Logger, short_preview};
 use crate::config::{
-    DEFAULT_ADDR, ServerConfig, format_mcp_endpoint_url, is_loopback_listen_addr,
+    DEFAULT_ADDR, DEFAULT_INSTRUCTIONS, ServerConfig, format_mcp_endpoint_url,
+    is_loopback_listen_addr,
 };
 use crate::http::{AppState, DEFAULT_SESSION_TTL, SessionStore, serve_connection};
 use crate::mcp::McpDispatcher;
@@ -60,6 +61,13 @@ pub fn format_startup_diagnostics(
             config.filter.rule_count()
         ))
     ));
+    if config.instructions != DEFAULT_INSTRUCTIONS {
+        lines.push(format!(
+            "{}  {}",
+            logger.cyan("ℹ instructions  "),
+            logger.dim(&short_preview(&config.instructions, 120))
+        ));
+    }
     if let Some(p) = path_env {
         lines.push(format!(
             "{}  {}",
@@ -143,9 +151,10 @@ pub fn run_server_with_listener(
         verbose: config.verbose,
     }));
     let sessions = Arc::new(SessionStore::new(DEFAULT_SESSION_TTL));
-    let dispatcher = Arc::new(McpDispatcher::new(
+    let dispatcher = Arc::new(McpDispatcher::with_instructions(
         Arc::clone(&tasks),
         config.server_name.clone(),
+        config.instructions.clone(),
     ));
 
     let state = Arc::new(AppState {
@@ -242,6 +251,7 @@ mod tests {
             listen_addr: "127.0.0.1:8765".parse().unwrap(),
             mcp_path: "/mcp".into(),
             server_name: "mcprun".into(),
+            instructions: DEFAULT_INSTRUCTIONS.into(),
             auth_token: auth_token.map(str::to_string),
             shell: ShellCommand {
                 bin: "/bin/zsh".into(),
@@ -263,8 +273,17 @@ mod tests {
             &logger,
         );
         assert!(!loop_lines.iter().any(|l| l.contains("SECURITY WARNING")));
+        assert!(!loop_lines.iter().any(|l| l.contains("ℹ instructions")));
         assert!(loop_lines.iter().any(|l| l.contains("http://127.0.0.1:8765/mcp")));
         assert!(loop_lines.iter().any(|l| l.contains("auth=none")));
+
+        let mut custom_cfg = make_cfg("127.0.0.1:8765", None);
+        custom_cfg.instructions = "Host shell.\nAvailable tools: rg, jq.".into();
+        let custom_lines =
+            format_startup_diagnostics(&custom_cfg, "127.0.0.1:8765", None, &logger);
+        assert!(custom_lines.iter().any(|l| {
+            l.contains("ℹ instructions  ") && l.contains("Host shell. Available tools: rg, jq.")
+        }));
 
         let pub_lines =
             format_startup_diagnostics(&make_cfg("", None), "0.0.0.0:8765", None, &logger);

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
 pub const DEFAULT_SERVER_NAME: &str = "mcprun";
+pub const DEFAULT_INSTRUCTIONS: &str = "Host shell command execution outside the client sandbox.";
 pub const DEFAULT_WAIT_SEC: u64 = 15;
 pub const MAX_WAIT_SEC: u64 = 25;
 pub const DEFAULT_TAIL_LINES: usize = 100;
@@ -64,6 +65,7 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     pub mcp_path: String,
     pub server_name: String,
+    pub instructions: String,
     pub auth_token: Option<String>,
     pub shell: ShellCommand,
     pub default_timeout_sec: u64,
@@ -83,6 +85,8 @@ impl ServerConfig {
             "" => DEFAULT_SERVER_NAME.to_string(),
             trimmed => trimmed.to_string(),
         };
+        let instructions =
+            resolve_instructions(cli.instructions.as_deref(), &cli.append_instructions);
         let auth_token = cli
             .token
             .as_deref()
@@ -104,6 +108,7 @@ impl ServerConfig {
             listen_addr,
             mcp_path,
             server_name,
+            instructions,
             auth_token,
             shell,
             default_timeout_sec: cli.timeout.max(1),
@@ -122,6 +127,8 @@ pub struct Cli {
     pub addr: String,
     pub path: String,
     pub name: String,
+    pub instructions: Option<String>,
+    pub append_instructions: Vec<String>,
     pub token: Option<String>,
     pub shell: Option<String>,
     pub timeout: u64,
@@ -140,6 +147,8 @@ impl Default for Cli {
             addr: DEFAULT_ADDR.to_string(),
             path: DEFAULT_MCP_PATH.to_string(),
             name: DEFAULT_SERVER_NAME.to_string(),
+            instructions: None,
+            append_instructions: Vec::new(),
             token: None,
             shell: None,
             timeout: 300,
@@ -155,6 +164,7 @@ impl Default for Cli {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     Run(Cli),
     PrintAndExit(String),
@@ -196,6 +206,8 @@ impl Cli {
             ("MCPRUN_ADDR", |c, v| c.addr = v),
             ("MCPRUN_PATH", |c, v| c.path = v),
             ("MCPRUN_NAME", |c, v| c.name = v),
+            ("MCPRUN_INSTRUCTIONS", |c, v| c.instructions = Some(v)),
+            ("MCPRUN_APPEND_INSTRUCTIONS", |c, v| c.append_instructions.push(v)),
             ("MCPRUN_TOKEN", |c, v| c.token = Some(v)),
             ("MCPRUN_SHELL", |c, v| c.shell = Some(v)),
             ("MCPRUN_IDLE_TIMEOUT", |c, v| c.idle_timeout = Some(v)),
@@ -346,6 +358,8 @@ fn apply_string_flag(
         ("--addr", |c, v| c.addr = v),
         ("--path", |c, v| c.path = v),
         ("--name", |c, v| c.name = v),
+        ("--instructions", |c, v| c.instructions = Some(v)),
+        ("--append-instructions", |c, v| c.append_instructions.push(v)),
         ("--token", |c, v| c.token = Some(v)),
         ("--shell", |c, v| c.shell = Some(v)),
         ("--idle-timeout", |c, v| c.idle_timeout = Some(v)),
@@ -407,6 +421,9 @@ Options:\n\
   --addr <ADDR>            HTTP listen address [env: MCPRUN_ADDR] [default: 127.0.0.1:8765]\n\
   --path <PATH>            MCP HTTP endpoint path [env: MCPRUN_PATH] [default: /mcp]\n\
   --name <NAME>            MCP server name and title [env: MCPRUN_NAME] [default: mcprun]\n\
+  --instructions <TEXT>    Override MCP server instructions [env: MCPRUN_INSTRUCTIONS]\n\
+  --append-instructions <TEXT>
+                         Append to MCP server instructions (repeatable) [env: MCPRUN_APPEND_INSTRUCTIONS]\n\
   --token <TOKEN>          Optional Bearer auth token [env: MCPRUN_TOKEN]\n\
   --shell <SHELL>          Shell binary override [env: MCPRUN_SHELL]\n\
   --timeout <SEC>          Default command timeout in seconds [env: MCPRUN_TIMEOUT] [default: 300]\n\
@@ -634,6 +651,23 @@ fn resolve_shell_with<F: Fn(&Path) -> bool>(
         bin: default_bin.to_string(),
         flag: shell_flag_for(default_bin).to_string(),
     }
+}
+
+/// Resolves MCP server `instructions` from an optional base override and ordered append snippets.
+pub fn resolve_instructions(override_text: Option<&str>, appends: &[String]) -> String {
+    let base = override_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_INSTRUCTIONS);
+    let mut out = String::from(base);
+    for extra in appends {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            out.push('\n');
+            out.push_str(trimmed);
+        }
+    }
+    out
 }
 
 static ID_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -875,7 +909,20 @@ mod tests {
         let cfg = ServerConfig::from_cli(cli).unwrap();
         assert_eq!(cfg.mcp_path, "/api");
         assert_eq!(cfg.server_name, DEFAULT_SERVER_NAME);
+        assert_eq!(cfg.instructions, DEFAULT_INSTRUCTIONS);
         assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(300)));
+
+        let inst_cli = Cli::parse_from_slice(&[
+            "--instructions",
+            "Custom base.",
+            "--append-instructions",
+            "Use rg and fd.",
+            "--append-instructions",
+            "Use jq.",
+        ])
+        .unwrap();
+        let inst_cfg = ServerConfig::from_cli(inst_cli).unwrap();
+        assert_eq!(inst_cfg.instructions, "Custom base.\nUse rg and fd.\nUse jq.");
 
         let bad_cli = Cli::parse_from_slice(&["--block-pattern", "["]).unwrap();
         assert!(ServerConfig::from_cli(bad_cli).is_err());
@@ -890,11 +937,42 @@ mod tests {
     }
 
     #[test]
+    fn test_resolve_instructions() {
+        assert_eq!(resolve_instructions(None, &[]), DEFAULT_INSTRUCTIONS);
+        assert_eq!(resolve_instructions(Some("   "), &[]), DEFAULT_INSTRUCTIONS);
+        assert_eq!(
+            resolve_instructions(
+                None,
+                &[
+                    "  ".to_string(),
+                    "  Available tools: rg, jq.  ".to_string(),
+                    "\n".to_string(),
+                    "Use uv for Python.".to_string(),
+                ]
+            ),
+            format!("{DEFAULT_INSTRUCTIONS}\nAvailable tools: rg, jq.\nUse uv for Python.")
+        );
+        assert_eq!(
+            resolve_instructions(Some("  Custom instructions.  "), &[]),
+            "Custom instructions."
+        );
+        assert_eq!(
+            resolve_instructions(
+                Some("Custom base."),
+                &["Extra 1.".to_string(), "  Extra 2. ".to_string()]
+            ),
+            "Custom base.\nExtra 1.\nExtra 2."
+        );
+    }
+
+    #[test]
     fn test_cli_env_flags_and_errors() {
         let env_map = |k: &str| match k {
             "MCPRUN_ADDR" => Some("0.0.0.0:9000".to_string()),
             "MCPRUN_PATH" => Some("custom".to_string()),
             "MCPRUN_NAME" => Some("env-srv".to_string()),
+            "MCPRUN_INSTRUCTIONS" => Some("Env instructions.".to_string()),
+            "MCPRUN_APPEND_INSTRUCTIONS" => Some("Env append.".to_string()),
             "MCPRUN_TOKEN" => Some("env-secret".to_string()),
             "MCPRUN_SHELL" => Some("/bin/sh".to_string()),
             "MCPRUN_TIMEOUT" => Some("45".to_string()),
@@ -909,6 +987,10 @@ mod tests {
         let CliAction::Run(cli) = Cli::parse_with_env(
             [
                 "--addr=127.0.0.1:7000",
+                "--instructions=CLI instructions.",
+                "--append-instructions",
+                "CLI append 1.",
+                "--append-instructions=CLI append 2.",
                 "--token=cli-secret",
                 "--block-pattern",
                 "foo",
@@ -924,6 +1006,11 @@ mod tests {
         assert_eq!(cli.addr, "127.0.0.1:7000");
         assert_eq!(cli.path, "custom");
         assert_eq!(cli.name, "env-srv");
+        assert_eq!(cli.instructions.as_deref(), Some("CLI instructions."));
+        assert_eq!(
+            cli.append_instructions,
+            vec!["Env append.", "CLI append 1.", "CLI append 2."]
+        );
         assert_eq!(cli.token.as_deref(), Some("cli-secret"));
         assert_eq!(cli.shell.as_deref(), Some("/bin/sh"));
         assert_eq!(cli.timeout, 45);
@@ -941,6 +1028,11 @@ mod tests {
             panic!("expected Run");
         };
         assert_eq!(env_only_cli.token.as_deref(), Some("env-secret"));
+        assert_eq!(
+            env_only_cli.instructions.as_deref(),
+            Some("Env instructions.")
+        );
+        assert_eq!(env_only_cli.append_instructions, vec!["Env append."]);
 
         let flag_cli = Cli::parse_from_slice(&[
             "--path=/p",
@@ -963,7 +1055,13 @@ mod tests {
         assert!(flag_cli.verbose);
 
         let help = Cli::parse_with_env(["--help".to_string()], |_| None).unwrap();
-        assert!(matches!(help, CliAction::PrintAndExit(s) if s.contains("--addr")));
+        assert!(matches!(
+            help,
+            CliAction::PrintAndExit(s)
+                if s.contains("--addr")
+                    && s.contains("--instructions")
+                    && s.contains("--append-instructions")
+        ));
         let ver = Cli::parse_with_env(["-V".to_string()], |_| None).unwrap();
         assert!(matches!(ver, CliAction::PrintAndExit(s) if s.contains(env!("CARGO_PKG_VERSION"))));
 

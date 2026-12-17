@@ -1,6 +1,6 @@
 use crate::config::{
-    DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC, ShellCommand,
-    TailLines, WaitSec,
+    DEFAULT_INSTRUCTIONS, DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC,
+    ShellCommand, TailLines, WaitSec,
 };
 use crate::json::{
     JsonValue, obj_opt_i64, obj_opt_str, obj_opt_u64, obj_opt_usize, obj_req_str,
@@ -96,15 +96,25 @@ fn rpc_result(id: Option<JsonValue>, result: JsonValue) -> JsonValue {
 pub struct McpDispatcher {
     tasks: Arc<TaskManager>,
     server_name: String,
+    instructions: String,
     tools_json: String,
 }
 
 impl McpDispatcher {
     pub fn new(tasks: Arc<TaskManager>, server_name: String) -> Self {
+        Self::with_instructions(tasks, server_name, DEFAULT_INSTRUCTIONS.to_string())
+    }
+
+    pub fn with_instructions(
+        tasks: Arc<TaskManager>,
+        server_name: String,
+        instructions: String,
+    ) -> Self {
         let tools_json = build_tool_definitions_json(tasks.shell());
         Self {
             tasks,
             server_name,
+            instructions,
             tools_json,
         }
     }
@@ -155,7 +165,7 @@ impl McpDispatcher {
                 ),
                 (
                     "instructions",
-                    JsonValue::Str(INSTRUCTIONS.to_string()),
+                    JsonValue::Str(self.instructions.clone()),
                 ),
             ]),
         )
@@ -290,8 +300,6 @@ fn parse_status_args(args: &JsonValue) -> Result<(String, WaitSec, TailLines), S
 fn parse_list_args(args: &JsonValue) -> Result<(Option<String>, Option<usize>), String> {
     Ok((obj_opt_str(args, "status")?, obj_opt_usize(args, "limit")?))
 }
-
-const INSTRUCTIONS: &str = "Host shell command execution outside the client sandbox.";
 
 fn run_command_description(shell: &ShellCommand) -> String {
     if shell.is_bash() {
@@ -447,5 +455,41 @@ mod tests {
                 "expected migration hint for {legacy}, got {text}"
             );
         }
+    }
+
+    #[test]
+    fn test_initialize_instructions_default_and_custom() {
+        let init_req = |id: i64| {
+            JsonRpcMessage::from_json(
+                parse_json(
+                    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2025-03-26"}}}}"#)
+                        .as_bytes(),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let d_default = dispatcher();
+        let resp_default = d_default.handle_request(init_req(1));
+        assert_eq!(resp_default["result"]["instructions"], DEFAULT_INSTRUCTIONS);
+
+        let mgr = Arc::new(TaskManager::new(TaskConfig {
+            shell: ShellCommand {
+                bin: "/bin/sh".into(),
+                flag: "-c".into(),
+            },
+            default_timeout_sec: 10,
+            max_concurrent: 2,
+            max_tasks: 10,
+            task_ttl: Duration::from_secs(60),
+            filter: CommandFilter::new(false, &[]).unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        }));
+        let custom = "Custom instructions.\nTools: rg, jq, uv.";
+        let d_custom = McpDispatcher::with_instructions(mgr, "mcprun".into(), custom.to_string());
+        let resp_custom = d_custom.handle_request(init_req(2));
+        assert_eq!(resp_custom["result"]["instructions"], custom);
     }
 }

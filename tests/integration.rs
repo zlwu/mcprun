@@ -1,5 +1,5 @@
 use mcprun::ansi::Logger;
-use mcprun::config::{ServerConfig, ShellCommand, resolve_shell};
+use mcprun::config::{Cli, DEFAULT_INSTRUCTIONS, ServerConfig, ShellCommand, resolve_shell};
 use mcprun::http::{
     AppState, DEFAULT_SESSION_TTL, HttpRequest, HttpResponse, SessionStore, handle_http_request,
 };
@@ -567,6 +567,7 @@ fn test_http_options_405_health_and_sse_over_tcp() {
         listen_addr: addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -671,6 +672,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -702,6 +704,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -754,6 +757,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr: occ_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -783,6 +787,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         listen_addr: ok_addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -890,6 +895,7 @@ fn test_bearer_auth_mcp_and_tcp_sse() {
         listen_addr: addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: Some(secret.into()),
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -967,6 +973,7 @@ fn test_graceful_shutdown_drains_inflight_http_and_sse() {
         listen_addr: addr,
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
+        instructions: DEFAULT_INSTRUCTIONS.into(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -1109,5 +1116,67 @@ fn test_default_bash_schema_instructions_and_multiline_script() {
             .as_str()
             .unwrap()
             .contains("bash-ok:2")
+    );
+}
+
+#[test]
+fn test_custom_and_appended_instructions_initialize() {
+    let make_app_from_cli = |args: &[&str]| {
+        let cli = Cli::parse_from_slice(args).unwrap();
+        let cfg = ServerConfig::from_cli(cli).unwrap();
+        let tasks = Arc::new(TaskManager::new(TaskConfig {
+            shell: cfg.shell,
+            default_timeout_sec: cfg.default_timeout_sec,
+            max_concurrent: cfg.max_concurrent,
+            max_tasks: cfg.max_tasks,
+            task_ttl: cfg.task_ttl,
+            filter: cfg.filter,
+            logger: Logger::disabled(),
+            verbose: cfg.verbose,
+        }));
+        let dispatcher = Arc::new(McpDispatcher::with_instructions(
+            Arc::clone(&tasks),
+            cfg.server_name,
+            cfg.instructions,
+        ));
+        Arc::new(AppState {
+            dispatcher,
+            tasks,
+            sessions: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
+            mcp_path: cfg.mcp_path,
+            auth_token: cfg.auth_token,
+            shutdown: ShutdownSignal::new().unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        })
+    };
+
+    let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}"#;
+
+    let app_append = make_app_from_cli(&[
+        "--append-instructions",
+        "Available CLI tools: rg, fd, jq.",
+        "--append-instructions",
+        "Use uv for Python.",
+    ]);
+    let (status, _, body) = post_json_str(&app_append, None, init_payload);
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["result"]["instructions"],
+        format!("{DEFAULT_INSTRUCTIONS}\nAvailable CLI tools: rg, fd, jq.\nUse uv for Python.")
+            .as_str()
+    );
+
+    let app_override = make_app_from_cli(&[
+        "--instructions",
+        "Run build and diagnostic commands on the host.",
+        "--append-instructions",
+        "Installed tools: cargo, gh, docker.",
+    ]);
+    let (status, _, body) = post_json_str(&app_override, None, init_payload);
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["result"]["instructions"],
+        "Run build and diagnostic commands on the host.\nInstalled tools: cargo, gh, docker."
     );
 }
