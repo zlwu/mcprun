@@ -154,7 +154,7 @@ impl TaskStatusResponse {
 }
 
 #[derive(Debug, Clone)]
-pub struct RunCmdResponse {
+pub struct RunCommandResponse {
     pub status: TaskStatus,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
@@ -164,8 +164,8 @@ pub struct RunCmdResponse {
     pub task_id: Option<String>,
 }
 
-impl RunCmdResponse {
-    /// Builds a compact response for `run_cmd`, keeping `task_id` only when follow-up may be needed.
+impl RunCommandResponse {
+    /// Builds a compact response for `run_command`, keeping `task_id` only when follow-up may be needed.
     pub fn from_status(resp: TaskStatusResponse, max_bytes: usize) -> Self {
         let (output_tail, byte_truncated) =
             crate::ansi::cap_output_bytes(&resp.output_tail, max_bytes);
@@ -570,7 +570,7 @@ impl TaskManager {
         let preview_limit = if self.verbose { 200 } else { 60 };
         self.logger.log_event(
             &self.logger.magenta("▸ CLI   "),
-            "run_cmd",
+            "run_command",
             Some(seq),
             &format!(
                 "{} · {:?}",
@@ -725,7 +725,7 @@ impl TaskManager {
         };
         self.logger.log_event(
             &badge,
-            "run_cmd",
+            "run_command",
             Some(seq),
             &format!(
                 "{}{}",
@@ -1345,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn test_run_cmd_response_compact_and_follow_up_rules() {
+    fn test_run_command_response_compact_and_follow_up_rules() {
         let t0 = Timestamp::from_unix(1_700_000_000, 0);
         let t1 = Timestamp::from_unix(1_700_000_001, 250_000_000);
         let ok_status = TaskStatusResponse {
@@ -1365,7 +1365,7 @@ mod tests {
             output_tail: "hi".into(),
             truncated: false,
         };
-        let compact = RunCmdResponse::from_status(ok_status, 12 * 1024).to_json();
+        let compact = RunCommandResponse::from_status(ok_status, 12 * 1024).to_json();
         assert_eq!(compact["status"], "done");
         assert_eq!(compact["exit_code"], 0);
         assert_eq!(compact["duration_ms"], 1250);
@@ -1395,7 +1395,7 @@ mod tests {
             output_tail: String::new(),
             truncated: false,
         };
-        let fail_json = RunCmdResponse::from_status(fail_status, 12 * 1024).to_json();
+        let fail_json = RunCommandResponse::from_status(fail_status, 12 * 1024).to_json();
         assert_eq!(fail_json["task_id"], "task-fail");
         assert_eq!(fail_json["exit_code"], 2);
         assert_eq!(fail_json["error"], "exit status 2");
@@ -1420,7 +1420,7 @@ mod tests {
             output_tail: big_out,
             truncated: false,
         };
-        let trunc_json = RunCmdResponse::from_status(trunc_status, 12 * 1024).to_json();
+        let trunc_json = RunCommandResponse::from_status(trunc_status, 12 * 1024).to_json();
         assert_eq!(trunc_json["truncated"], true);
         assert_eq!(trunc_json["task_id"], "task-big");
         assert!(trunc_json["output_tail"].as_str().unwrap().len() <= 12 * 1024);
@@ -1443,7 +1443,7 @@ mod tests {
             output_tail: String::new(),
             truncated: false,
         };
-        let err_zero_json = RunCmdResponse::from_status(err_zero_status, 12 * 1024).to_json();
+        let err_zero_json = RunCommandResponse::from_status(err_zero_status, 12 * 1024).to_json();
         assert_eq!(err_zero_json["task_id"], "task-err0");
     }
 }

@@ -8,7 +8,7 @@ Zero-config HTTP-only MCP server with pure in-memory output buffering, only 3 le
 
 - **Native MCP Streamable HTTP**: Single endpoint (default `/mcp`) supporting JSON-RPC 2.0 `POST` (single & batch), `GET` SSE keepalive stream, `DELETE` session termination, `OPTIONS`, `GET /health`, and optional Bearer authentication (`--token` / `MCPRUN_TOKEN`).
 - **Fast Sync + Compact Output**: Fast commands return a compact payload (`status`, `exit_code`, `duration_ms`, ANSI-cleaned `output_tail`, `truncated`) within `wait_sec` (default `15s`, max `25s`); longer-running, failed, or byte-capped commands include `task_id` for polling via `get_task_status`.
-- **Pure In-Memory Ring Buffer**: Keeps up to 256 KiB of combined `stdout`/`stderr` per task in memory with ANSI/CR stripping, head+tail line summary (`1/4 head + omitted + 3/4 tail` when `tail_lines >= 20`), and a UTF-8 safe 12 KiB `run_cmd` output cap (no log files written to disk).
+- **Pure In-Memory Ring Buffer**: Keeps up to 256 KiB of combined `stdout`/`stderr` per task in memory with ANSI/CR stripping, head+tail line summary (`1/4 head + omitted + 3/4 tail` when `tail_lines >= 20`), and a UTF-8 safe 12 KiB `run_command` output cap (no log files written to disk).
 - **Process-Group Supervision**: Spawns commands in their own process group (`setpgid`) and terminates with `SIGTERM` followed by `SIGKILL` after 5s on cancellation, timeout, or graceful shutdown.
 - **Dangerous Command Filter**: Built-in regex filter blocking common destructive patterns (e.g. `rm -rf /`, `git push --force`, `git reset --hard`, `mkfs`, `dd of=/dev/`, `chmod -R 777 /`, fork bomb, `shutdown`/`reboot`), toggleable or extensible via CLI flags.
 - **Size-Optimized Binary**: Built with `opt-level = "z"`, LTO, `codegen-units = 1`, `panic = "abort"`, stripped symbols, and only 3 zero-transitive-dependency crates (`httparse`, `libc`, `regex-lite`) over pure `std` threads/TCP/JSON/CLI/time (~494 KiB on stable Rust; ~234 KiB in release builds with nightly `-Z build-std` + `-C panic=immediate-abort`).
@@ -50,7 +50,7 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 
 | Tool | Description |
 | --- | --- |
-| `run_cmd` | Execute a host shell command (`command`, optional `cwd`, `wait_sec` `0..=25` default `15`, `timeout_sec`, `tail_lines` default `60`, output capped at 12 KiB). |
+| `run_command` | Execute a host shell command (`command`, optional `cwd`, `wait_sec` `0..=25` default `15`, `timeout_sec`, `tail_lines` default `60`, output capped at 12 KiB). |
 | `get_task_status` | Poll task status, exit code, `output_tail`, and `truncated` flag (supports long-polling via `wait_sec` up to `25s`, `tail_lines` default `100`). |
 | `cancel_task` | Cancel a queued or running task (`SIGTERM` -> 5s -> `SIGKILL` to its process group). |
 | `list_tasks` | List recent or active tasks sorted newest first (filterable by `status` and `limit`). |

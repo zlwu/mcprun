@@ -179,7 +179,7 @@ fn test_mcp_lifecycle_batch_and_errors() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["run_cmd", "get_task_status", "cancel_task", "list_tasks"]
+        vec!["run_command", "get_task_status", "cancel_task", "list_tasks"]
     );
     for t in tools {
         assert_eq!(t["annotations"]["readOnlyHint"], true);
@@ -240,7 +240,7 @@ fn test_mcp_lifecycle_batch_and_errors() {
 }
 
 #[test]
-fn test_run_cmd_sync_async_cancel_list_and_filter() {
+fn test_run_command_sync_async_cancel_list_and_filter() {
     let (app, _tasks, _tx) = test_app("mcprun");
 
     // 1. Fast sync command: stdout + stderr + ANSI strip + cwd + clean schema
@@ -253,7 +253,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
         (
             "params",
             JsonValue::object(vec![
-                ("name", JsonValue::Str("run_cmd".into())),
+                ("name", JsonValue::Str("run_command".into())),
                 (
                     "arguments",
                     JsonValue::object(vec![
@@ -297,7 +297,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (_, _, fail_resp) = post_json_str(
         &app,
         None,
-        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"echo fail-out; exit 2","wait_sec":5}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"echo fail-out; exit 2","wait_sec":5}}}"#,
     );
     let (fail_out, is_err) = parse_tool_json(&fail_resp);
     assert!(!is_err);
@@ -309,7 +309,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (_, _, big_resp) = post_json_str(
         &app,
         None,
-        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"awk 'BEGIN { for (i=1; i<=500; i++) printf \"row-%04d-abcdefghijklmnopqrstuvwxyz0123456789\\n\", i }'","wait_sec":10,"tail_lines":500}}}"#,
+        r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"awk 'BEGIN { for (i=1; i<=500; i++) printf \"row-%04d-abcdefghijklmnopqrstuvwxyz0123456789\\n\", i }'","wait_sec":10,"tail_lines":500}}}"#,
     );
     let (big_out, is_err) = parse_tool_json(&big_resp);
     assert!(!is_err);
@@ -347,7 +347,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (_, _, resp) = post_json_str(
         &app,
         None,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 0.4; echo slow-done","wait_sec":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 0.4; echo slow-done","wait_sec":0}}}"#,
     );
     let (async_out, is_err) = parse_tool_json(&resp);
     assert!(!is_err);
@@ -387,7 +387,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (_, _, resp) = post_json_str(
         &app,
         None,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 30","wait_sec":0}}}"#,
     );
     let (long_out, _) = parse_tool_json(&resp);
     let cancel_id = long_out["task_id"].as_str().unwrap().to_string();
@@ -436,7 +436,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
     let (_, _, danger_resp) = post_json_str(
         &app,
         None,
-        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"rm -rf /"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"rm -rf /"}}}"#,
     );
     let (danger_out, is_err) = parse_tool_json(&danger_resp);
     assert!(is_err);
@@ -444,7 +444,7 @@ fn test_run_cmd_sync_async_cancel_list_and_filter() {
 }
 
 #[test]
-fn test_ring_buffer_truncation_via_run_cmd() {
+fn test_ring_buffer_truncation_via_run_command() {
     let (app, _tasks, _tx) = test_app("mcprun");
     // Emit >300 KiB so the 256 KiB ring buffer truncates older lines.
     let body = JsonValue::object(vec![
@@ -454,7 +454,7 @@ fn test_ring_buffer_truncation_via_run_cmd() {
         (
             "params",
             JsonValue::object(vec![
-                ("name", JsonValue::Str("run_cmd".into())),
+                ("name", JsonValue::Str("run_command".into())),
                 (
                     "arguments",
                     JsonValue::object(vec![
@@ -729,7 +729,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
 
     // Launch a long-running task via raw HTTP POST
     let mut stream = TcpStream::connect(listen_addr).unwrap();
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 30","wait_sec":0}}}"#;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 30","wait_sec":0}}}"#;
     let req = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -1011,7 +1011,7 @@ fn test_graceful_shutdown_drains_inflight_http_and_sse() {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_cmd","arguments":{"command":"sleep 10","wait_sec":10}}}"#;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"sleep 10","wait_sec":10}}}"#;
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
             body.len(),
@@ -1070,7 +1070,7 @@ fn test_default_bash_schema_instructions_and_multiline_script() {
     );
     assert_eq!(status, 200);
     let tools = list_body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools[0]["name"], "run_cmd");
+    assert_eq!(tools[0]["name"], "run_command");
     let tool_desc = tools[0]["description"].as_str().unwrap();
     assert!(tool_desc.contains("bash -lc (3.2+)"));
     assert_eq!(
@@ -1086,7 +1086,7 @@ fn test_default_bash_schema_instructions_and_multiline_script() {
         (
             "params",
             JsonValue::object(vec![
-                ("name", JsonValue::Str("run_cmd".into())),
+                ("name", JsonValue::Str("run_command".into())),
                 (
                     "arguments",
                     JsonValue::object(vec![

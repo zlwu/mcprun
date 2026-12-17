@@ -524,12 +524,12 @@ mod tests {
     #[test]
     fn test_logger_format_event_alignment() {
         let plain = Logger::disabled();
-        let cli_line = plain.format_event("▸ CLI   ", "run_cmd", Some(1), r#"/tmp · "echo hi""#);
+        let cli_line = plain.format_event("▸ CLI   ", "run_command", Some(1), r#"/tmp · "echo hi""#);
         let http_line = plain.format_event("→ HTTP  ", "POST /mcp", None, "Accept=\"*/*\"");
 
         assert_eq!(
             cli_line,
-            "▸ CLI     run_cmd         #1    /tmp · \"echo hi\""
+            "▸ CLI     run_command     #1    /tmp · \"echo hi\""
         );
         assert_eq!(
             http_line,
@@ -548,8 +548,8 @@ mod tests {
 
         // Colored logger wraps subject (bold) and #seq (dim)
         let colored = Logger::with_color(true);
-        let c_line = colored.format_event("▸ CLI   ", "run_cmd", Some(12), "detail");
-        assert!(c_line.contains("\x1b[1mrun_cmd       \x1b[0m"));
+        let c_line = colored.format_event("▸ CLI   ", "run_command", Some(12), "detail");
+        assert!(c_line.contains("\x1b[1mrun_command   \x1b[0m"));
         assert!(c_line.contains("\x1b[2m#12 \x1b[0m"));
     }
 }
