@@ -68,6 +68,13 @@ pub fn format_startup_diagnostics(
             logger.dim(&short_preview(&config.instructions, 120))
         ));
     }
+    for (tool, extra) in &config.tool_description_appends {
+        lines.push(format!(
+            "{}  {}",
+            logger.cyan("ℹ tool desc     "),
+            logger.dim(&format!("{tool} · {}", short_preview(extra, 120)))
+        ));
+    }
     if let Some(p) = path_env {
         lines.push(format!(
             "{}  {}",
@@ -151,10 +158,11 @@ pub fn run_server_with_listener(
         verbose: config.verbose,
     }));
     let sessions = Arc::new(SessionStore::new(DEFAULT_SESSION_TTL));
-    let dispatcher = Arc::new(McpDispatcher::with_instructions(
+    let dispatcher = Arc::new(McpDispatcher::with_options(
         Arc::clone(&tasks),
         config.server_name.clone(),
         config.instructions.clone(),
+        &config.tool_description_appends,
     ));
 
     let state = Arc::new(AppState {
@@ -242,6 +250,7 @@ mod tests {
     use super::*;
     use crate::config::ShellCommand;
     use crate::safety::CommandFilter;
+    use std::collections::BTreeMap;
 
     #[test]
     fn test_format_startup_diagnostics_loopback_and_public() {
@@ -252,6 +261,7 @@ mod tests {
             mcp_path: "/mcp".into(),
             server_name: "mcprun".into(),
             instructions: DEFAULT_INSTRUCTIONS.into(),
+            tool_description_appends: BTreeMap::new(),
             auth_token: auth_token.map(str::to_string),
             shell: ShellCommand {
                 bin: "/bin/zsh".into(),
@@ -274,15 +284,21 @@ mod tests {
         );
         assert!(!loop_lines.iter().any(|l| l.contains("SECURITY WARNING")));
         assert!(!loop_lines.iter().any(|l| l.contains("ℹ instructions")));
+        assert!(!loop_lines.iter().any(|l| l.contains("ℹ tool desc")));
         assert!(loop_lines.iter().any(|l| l.contains("http://127.0.0.1:8765/mcp")));
         assert!(loop_lines.iter().any(|l| l.contains("auth=none")));
 
         let mut custom_cfg = make_cfg("127.0.0.1:8765", None);
         custom_cfg.instructions = "Host shell.\nAvailable tools: rg, jq.".into();
+        custom_cfg.tool_description_appends =
+            BTreeMap::from([("run_command".into(), "Extra tools: rg, jq.".into())]);
         let custom_lines =
             format_startup_diagnostics(&custom_cfg, "127.0.0.1:8765", None, &logger);
         assert!(custom_lines.iter().any(|l| {
             l.contains("ℹ instructions  ") && l.contains("Host shell. Available tools: rg, jq.")
+        }));
+        assert!(custom_lines.iter().any(|l| {
+            l.contains("ℹ tool desc     ") && l.contains("run_command · Extra tools: rg, jq.")
         }));
 
         let pub_lines =

@@ -64,6 +64,7 @@ All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHin
 | `--name <NAME>` | `MCPRUN_NAME` | `mcprun` | Server `name` and `title` in `initialize`. |
 | `--instructions <TEXT>` | `MCPRUN_INSTRUCTIONS` | Built-in default | Override MCP server `instructions` in `initialize`. |
 | `--append-instructions <TEXT>` | `MCPRUN_APPEND_INSTRUCTIONS` | — | Append to MCP server `instructions` (repeatable on CLI). |
+| `--append-tool-description <TOOL=TEXT>` | `MCPRUN_APPEND_TOOL_DESCRIPTION` | — | Append text to a tool's description (e.g. `run_command=...`; repeatable on CLI). |
 | `--token <TOKEN>` | `MCPRUN_TOKEN` | — | Optional Bearer auth token for `/mcp` (`OPTIONS` and `/health` exempt). |
 | `--shell <SHELL>` | `MCPRUN_SHELL` | `bash -lc` (Homebrew / `/bin/bash` / `/usr/bin/bash`, fallback `/bin/sh -c`) | Shell binary override. |
 | `--timeout <SEC>` | `MCPRUN_TIMEOUT` | `300` | Default per-command timeout in seconds. |

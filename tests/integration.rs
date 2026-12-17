@@ -9,6 +9,7 @@ use mcprun::safety::CommandFilter;
 use mcprun::server::{bind_and_run, run_server_with_listener};
 use mcprun::sync::ShutdownSignal;
 use mcprun::task::{TaskConfig, TaskManager};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
@@ -568,6 +569,7 @@ fn test_http_options_405_health_and_sse_over_tcp() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -673,6 +675,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -705,6 +708,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -758,6 +762,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -788,6 +793,7 @@ fn test_server_graceful_shutdown_and_idle_timeout() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -896,6 +902,7 @@ fn test_bearer_auth_mcp_and_tcp_sse() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: Some(secret.into()),
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -974,6 +981,7 @@ fn test_graceful_shutdown_drains_inflight_http_and_sse() {
         mcp_path: "/mcp".into(),
         server_name: "mcprun".into(),
         instructions: DEFAULT_INSTRUCTIONS.into(),
+        tool_description_appends: BTreeMap::new(),
         auth_token: None,
         shell: ShellCommand {
             bin: "/bin/sh".into(),
@@ -1134,10 +1142,11 @@ fn test_custom_and_appended_instructions_initialize() {
             logger: Logger::disabled(),
             verbose: cfg.verbose,
         }));
-        let dispatcher = Arc::new(McpDispatcher::with_instructions(
+        let dispatcher = Arc::new(McpDispatcher::with_options(
             Arc::clone(&tasks),
             cfg.server_name,
             cfg.instructions,
+            &cfg.tool_description_appends,
         ));
         Arc::new(AppState {
             dispatcher,
@@ -1179,4 +1188,72 @@ fn test_custom_and_appended_instructions_initialize() {
         body["result"]["instructions"],
         "Run build and diagnostic commands on the host.\nInstalled tools: cargo, gh, docker."
     );
+}
+
+#[test]
+fn test_append_tool_description_in_tools_list() {
+    let make_app_from_cli = |args: &[&str]| {
+        let cli = Cli::parse_from_slice(args).unwrap();
+        let cfg = ServerConfig::from_cli(cli).unwrap();
+        let tasks = Arc::new(TaskManager::new(TaskConfig {
+            shell: cfg.shell,
+            default_timeout_sec: cfg.default_timeout_sec,
+            max_concurrent: cfg.max_concurrent,
+            max_tasks: cfg.max_tasks,
+            task_ttl: cfg.task_ttl,
+            filter: cfg.filter,
+            logger: Logger::disabled(),
+            verbose: cfg.verbose,
+        }));
+        let dispatcher = Arc::new(McpDispatcher::with_options(
+            Arc::clone(&tasks),
+            cfg.server_name,
+            cfg.instructions,
+            &cfg.tool_description_appends,
+        ));
+        Arc::new(AppState {
+            dispatcher,
+            tasks,
+            sessions: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
+            mcp_path: cfg.mcp_path,
+            auth_token: cfg.auth_token,
+            shutdown: ShutdownSignal::new().unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        })
+    };
+
+    let list_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let base_app = make_app_from_cli(&[]);
+    let (status, _, base_body) = post_json_str(&base_app, None, list_req);
+    assert_eq!(status, 200);
+    let base_tools = base_body["result"]["tools"].as_array().unwrap();
+    let base_desc = base_tools[0]["description"].as_str().unwrap();
+
+    let extra_app = make_app_from_cli(&[
+        "--append-tool-description",
+        "run_command=Available host CLI tools: rg, fd, jq.",
+        "--append-tool-description=run_command=Set FOO=1 BAR=2 when running tests.",
+        "--append-tool-description",
+        "get_task_status=Poll every 5s.",
+    ]);
+    let (status, _, extra_body) = post_json_str(&extra_app, None, list_req);
+    assert_eq!(status, 200);
+    let extra_tools = extra_body["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        extra_tools[0]["description"].as_str().unwrap(),
+        format!(
+            "{base_desc}\nAvailable host CLI tools: rg, fd, jq.\nSet FOO=1 BAR=2 when running tests."
+        )
+    );
+    assert_eq!(
+        extra_tools[1]["description"].as_str().unwrap(),
+        format!(
+            "{}\nPoll every 5s.",
+            base_tools[1]["description"].as_str().unwrap()
+        )
+    );
+    for i in 2..4 {
+        assert_eq!(extra_tools[i]["description"], base_tools[i]["description"]);
+    }
 }

@@ -10,6 +10,7 @@ use crate::task::{
     DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, RunCommandInput, RunCommandResponse, TaskManager,
     TaskStatusFilter,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -102,7 +103,12 @@ pub struct McpDispatcher {
 
 impl McpDispatcher {
     pub fn new(tasks: Arc<TaskManager>, server_name: String) -> Self {
-        Self::with_instructions(tasks, server_name, DEFAULT_INSTRUCTIONS.to_string())
+        Self::with_options(
+            tasks,
+            server_name,
+            DEFAULT_INSTRUCTIONS.to_string(),
+            &BTreeMap::new(),
+        )
     }
 
     pub fn with_instructions(
@@ -110,7 +116,16 @@ impl McpDispatcher {
         server_name: String,
         instructions: String,
     ) -> Self {
-        let tools_json = build_tool_definitions_json(tasks.shell());
+        Self::with_options(tasks, server_name, instructions, &BTreeMap::new())
+    }
+
+    pub fn with_options(
+        tasks: Arc<TaskManager>,
+        server_name: String,
+        instructions: String,
+        tool_description_appends: &BTreeMap<String, String>,
+    ) -> Self {
+        let tools_json = build_tool_definitions_json(tasks.shell(), tool_description_appends);
         Self {
             tasks,
             server_name,
@@ -315,22 +330,67 @@ fn run_command_description(shell: &ShellCommand) -> String {
     }
 }
 
-const TOOL_DEFINITIONS_PREFIX: &str = r#"[{"name":"run_command","description":"#;
+const TOOL_ANNOTATIONS: &str = r#"{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}"#;
 
-const TOOL_DEFINITIONS_SUFFIX: &str = concat!(
-    r#","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"command":{"type":"string","description":"Command or script."},"cwd":{"type":"string","description":"Optional working directory."},"wait_sec":{"type":"integer","description":"Sync wait seconds before returning (default 15, max 25).","default":15,"minimum":0,"maximum":25},"timeout_sec":{"type":"integer","description":"Optional execution timeout in seconds (defaults to --timeout)."},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 60; output_tail capped at 12KB).","default":60,"minimum":1}},"required":["command"]}},"#,
-    r#"{"name":"get_task_status","description":"Check task status, exit_code, and output_tail. Supports long polling via wait_sec (max 25s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by run_command."},"wait_sec":{"type":"integer","description":"Long-poll seconds (default 0, max 25). Returns early when done.","default":0,"minimum":0,"maximum":25},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 100).","default":100,"minimum":1}},"required":["task_id"]}},"#,
-    r#"{"name":"cancel_task","description":"Cancel a queued or running task (SIGTERM then SIGKILL after 5s).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID to cancel."}},"required":["task_id"]}},"#,
-    r#"{"name":"list_tasks","description":"List recent or active tasks (newest first).","annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"inputSchema":{"type":"object","properties":{"status":{"type":"string","description":"Status filter: all, active, queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Max tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}}]"#
-);
+const GET_TASK_STATUS_DESC: &str =
+    "Check task status, exit_code, and output_tail. Supports long polling via wait_sec (max 25s).";
+const CANCEL_TASK_DESC: &str =
+    "Cancel a queued or running task (SIGTERM then SIGKILL after 5s).";
+const LIST_TASKS_DESC: &str = "List recent or active tasks (newest first).";
 
-pub fn build_tool_definitions_json(shell: &ShellCommand) -> String {
-    let desc = run_command_description(shell);
-    let mut out =
-        String::with_capacity(TOOL_DEFINITIONS_PREFIX.len() + TOOL_DEFINITIONS_SUFFIX.len() + desc.len() + 16);
-    out.push_str(TOOL_DEFINITIONS_PREFIX);
-    write_escaped_str(&mut out, &desc);
-    out.push_str(TOOL_DEFINITIONS_SUFFIX);
+const RUN_COMMAND_SCHEMA: &str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Command or script."},"cwd":{"type":"string","description":"Optional working directory."},"wait_sec":{"type":"integer","description":"Sync wait seconds before returning (default 15, max 25).","default":15,"minimum":0,"maximum":25},"timeout_sec":{"type":"integer","description":"Optional execution timeout in seconds (defaults to --timeout)."},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 60; output_tail capped at 12KB).","default":60,"minimum":1}},"required":["command"]}"#;
+const GET_TASK_STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID returned by run_command."},"wait_sec":{"type":"integer","description":"Long-poll seconds (default 0, max 25). Returns early when done.","default":0,"minimum":0,"maximum":25},"tail_lines":{"type":"integer","description":"Trailing ANSI-cleaned lines (default 100).","default":100,"minimum":1}},"required":["task_id"]}"#;
+const CANCEL_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID to cancel."}},"required":["task_id"]}"#;
+const LIST_TASKS_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","description":"Status filter: all, active, queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Max tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}"#;
+
+fn append_tool_def(
+    out: &mut String,
+    first: bool,
+    name: &str,
+    base_desc: &str,
+    schema_json: &str,
+    extra_descriptions: &BTreeMap<String, String>,
+) {
+    out.push_str(if first { "{\"name\":" } else { ",{\"name\":" });
+    write_escaped_str(out, name);
+    out.push_str(",\"description\":");
+    if let Some(extra) = extra_descriptions
+        .get(name)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let mut combined = String::with_capacity(base_desc.len() + 1 + extra.len());
+        combined.push_str(base_desc);
+        combined.push('\n');
+        combined.push_str(extra);
+        write_escaped_str(out, &combined);
+    } else {
+        write_escaped_str(out, base_desc);
+    }
+    out.push_str(",\"annotations\":");
+    out.push_str(TOOL_ANNOTATIONS);
+    out.push_str(",\"inputSchema\":");
+    out.push_str(schema_json);
+    out.push('}');
+}
+
+pub fn build_tool_definitions_json(
+    shell: &ShellCommand,
+    extra_descriptions: &BTreeMap<String, String>,
+) -> String {
+    let run_desc = run_command_description(shell);
+    let tools = [
+        ("run_command", run_desc.as_str(), RUN_COMMAND_SCHEMA),
+        ("get_task_status", GET_TASK_STATUS_DESC, GET_TASK_STATUS_SCHEMA),
+        ("cancel_task", CANCEL_TASK_DESC, CANCEL_TASK_SCHEMA),
+        ("list_tasks", LIST_TASKS_DESC, LIST_TASKS_SCHEMA),
+    ];
+    let mut out = String::with_capacity(2048);
+    out.push('[');
+    for (idx, (name, desc, schema)) in tools.into_iter().enumerate() {
+        append_tool_def(&mut out, idx == 0, name, desc, schema, extra_descriptions);
+    }
+    out.push(']');
     out
 }
 
@@ -367,7 +427,8 @@ mod tests {
             bin: "/bin/bash".into(),
             flag: "-lc".into(),
         };
-        let parsed = parse_json(build_tool_definitions_json(&bash_shell).as_bytes()).unwrap();
+        let empty = BTreeMap::new();
+        let parsed = parse_json(build_tool_definitions_json(&bash_shell, &empty).as_bytes()).unwrap();
         let arr = parsed.as_array().unwrap();
         assert_eq!(arr.len(), 4);
         assert_eq!(arr[0]["name"], "run_command");
@@ -394,7 +455,7 @@ mod tests {
             bin: "/bin/sh".into(),
             flag: "-c".into(),
         };
-        let sh_parsed = parse_json(build_tool_definitions_json(&sh_shell).as_bytes()).unwrap();
+        let sh_parsed = parse_json(build_tool_definitions_json(&sh_shell, &empty).as_bytes()).unwrap();
         let sh_tool_desc = sh_parsed.as_array().unwrap()[0]["description"]
             .as_str()
             .unwrap();
@@ -406,11 +467,76 @@ mod tests {
             flag: "-c".into(),
         };
         let weird_parsed =
-            parse_json(build_tool_definitions_json(&weird_shell).as_bytes()).unwrap();
+            parse_json(build_tool_definitions_json(&weird_shell, &empty).as_bytes()).unwrap();
         let weird_tool_desc = weird_parsed.as_array().unwrap()[0]["description"]
             .as_str()
             .unwrap();
         assert!(weird_tool_desc.contains(r#"/opt/my "custom"\shell -c"#));
+
+        let blank_map = BTreeMap::from([("run_command".to_string(), "   ".to_string())]);
+        let blank_extra =
+            parse_json(build_tool_definitions_json(&bash_shell, &blank_map).as_bytes()).unwrap();
+        assert_eq!(
+            blank_extra.as_array().unwrap()[0]["description"]
+                .as_str()
+                .unwrap(),
+            bash_tool_desc
+        );
+
+        let extra_run = "Extra tools: \"rg\", jq.\nSet FOO=1 BAR=2.";
+        let extra_status = "Poll every 5s.";
+        let extra_map = BTreeMap::from([
+            ("run_command".to_string(), extra_run.to_string()),
+            ("get_task_status".to_string(), extra_status.to_string()),
+        ]);
+        let extra_parsed =
+            parse_json(build_tool_definitions_json(&bash_shell, &extra_map).as_bytes()).unwrap();
+        let extra_arr = extra_parsed.as_array().unwrap();
+        assert_eq!(
+            extra_arr[0]["description"].as_str().unwrap(),
+            format!("{bash_tool_desc}\n{extra_run}")
+        );
+        assert_eq!(
+            extra_arr[1]["description"].as_str().unwrap(),
+            format!("{GET_TASK_STATUS_DESC}\n{extra_status}")
+        );
+        for i in 2..4 {
+            assert_eq!(extra_arr[i]["description"], arr[i]["description"]);
+        }
+
+        let mgr = Arc::new(TaskManager::new(TaskConfig {
+            shell: bash_shell,
+            default_timeout_sec: 10,
+            max_concurrent: 2,
+            max_tasks: 10,
+            task_ttl: Duration::from_secs(60),
+            filter: CommandFilter::new(false, &[]).unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        }));
+        let d_opts = McpDispatcher::with_options(
+            mgr,
+            "mcprun".into(),
+            DEFAULT_INSTRUCTIONS.into(),
+            &extra_map,
+        );
+        let list_req = JsonRpcMessage::from_json(
+            parse_json(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap(),
+        )
+        .unwrap();
+        let list_resp = parse_json(d_opts.handle_request(list_req).to_json_string().as_bytes()).unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools[0]["description"].as_str().unwrap(),
+            format!("{bash_tool_desc}\n{extra_run}")
+        );
+        assert_eq!(
+            tools[1]["description"].as_str().unwrap(),
+            format!("{GET_TASK_STATUS_DESC}\n{extra_status}")
+        );
+        for i in 2..4 {
+            assert_eq!(tools[i]["description"], arr[i]["description"]);
+        }
     }
 
     #[test]

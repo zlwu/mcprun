@@ -1,4 +1,5 @@
 use crate::safety::CommandFilter;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use std::str::FromStr;
@@ -9,6 +10,12 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1:8765";
 pub const DEFAULT_MCP_PATH: &str = "/mcp";
 pub const DEFAULT_SERVER_NAME: &str = "mcprun";
 pub const DEFAULT_INSTRUCTIONS: &str = "Host shell command execution outside the client sandbox.";
+pub const KNOWN_TOOL_NAMES: &[&str] = &[
+    "run_command",
+    "get_task_status",
+    "cancel_task",
+    "list_tasks",
+];
 pub const DEFAULT_WAIT_SEC: u64 = 15;
 pub const MAX_WAIT_SEC: u64 = 25;
 pub const DEFAULT_TAIL_LINES: usize = 100;
@@ -66,6 +73,7 @@ pub struct ServerConfig {
     pub mcp_path: String,
     pub server_name: String,
     pub instructions: String,
+    pub tool_description_appends: BTreeMap<String, String>,
     pub auth_token: Option<String>,
     pub shell: ShellCommand,
     pub default_timeout_sec: u64,
@@ -87,6 +95,8 @@ impl ServerConfig {
         };
         let instructions =
             resolve_instructions(cli.instructions.as_deref(), &cli.append_instructions);
+        let tool_description_appends =
+            parse_tool_description_appends(&cli.append_tool_description)?;
         let auth_token = cli
             .token
             .as_deref()
@@ -109,6 +119,7 @@ impl ServerConfig {
             mcp_path,
             server_name,
             instructions,
+            tool_description_appends,
             auth_token,
             shell,
             default_timeout_sec: cli.timeout.max(1),
@@ -129,6 +140,7 @@ pub struct Cli {
     pub name: String,
     pub instructions: Option<String>,
     pub append_instructions: Vec<String>,
+    pub append_tool_description: Vec<String>,
     pub token: Option<String>,
     pub shell: Option<String>,
     pub timeout: u64,
@@ -149,6 +161,7 @@ impl Default for Cli {
             name: DEFAULT_SERVER_NAME.to_string(),
             instructions: None,
             append_instructions: Vec::new(),
+            append_tool_description: Vec::new(),
             token: None,
             shell: None,
             timeout: 300,
@@ -208,6 +221,7 @@ impl Cli {
             ("MCPRUN_NAME", |c, v| c.name = v),
             ("MCPRUN_INSTRUCTIONS", |c, v| c.instructions = Some(v)),
             ("MCPRUN_APPEND_INSTRUCTIONS", |c, v| c.append_instructions.push(v)),
+            ("MCPRUN_APPEND_TOOL_DESCRIPTION", |c, v| c.append_tool_description.push(v)),
             ("MCPRUN_TOKEN", |c, v| c.token = Some(v)),
             ("MCPRUN_SHELL", |c, v| c.shell = Some(v)),
             ("MCPRUN_IDLE_TIMEOUT", |c, v| c.idle_timeout = Some(v)),
@@ -360,6 +374,7 @@ fn apply_string_flag(
         ("--name", |c, v| c.name = v),
         ("--instructions", |c, v| c.instructions = Some(v)),
         ("--append-instructions", |c, v| c.append_instructions.push(v)),
+        ("--append-tool-description", |c, v| c.append_tool_description.push(v)),
         ("--token", |c, v| c.token = Some(v)),
         ("--shell", |c, v| c.shell = Some(v)),
         ("--idle-timeout", |c, v| c.idle_timeout = Some(v)),
@@ -424,6 +439,8 @@ Options:\n\
   --instructions <TEXT>    Override MCP server instructions [env: MCPRUN_INSTRUCTIONS]\n\
   --append-instructions <TEXT>
                          Append to MCP server instructions (repeatable) [env: MCPRUN_APPEND_INSTRUCTIONS]\n\
+  --append-tool-description <TOOL=TEXT>
+                         Append to a tool description (repeatable) [env: MCPRUN_APPEND_TOOL_DESCRIPTION]\n\
   --token <TOKEN>          Optional Bearer auth token [env: MCPRUN_TOKEN]\n\
   --shell <SHELL>          Shell binary override [env: MCPRUN_SHELL]\n\
   --timeout <SEC>          Default command timeout in seconds [env: MCPRUN_TIMEOUT] [default: 300]\n\
@@ -653,6 +670,21 @@ fn resolve_shell_with<F: Fn(&Path) -> bool>(
     }
 }
 
+/// Trims and joins non-empty appended snippets with newlines, returning `None` if all are empty.
+pub fn resolve_appended_text(appends: &[String]) -> Option<String> {
+    let mut out = String::new();
+    for extra in appends {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(trimmed);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// Resolves MCP server `instructions` from an optional base override and ordered append snippets.
 pub fn resolve_instructions(override_text: Option<&str>, appends: &[String]) -> String {
     let base = override_text
@@ -660,14 +692,41 @@ pub fn resolve_instructions(override_text: Option<&str>, appends: &[String]) -> 
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_INSTRUCTIONS);
     let mut out = String::from(base);
-    for extra in appends {
-        let trimmed = extra.trim();
-        if !trimmed.is_empty() {
-            out.push('\n');
-            out.push_str(trimmed);
-        }
+    if let Some(extra) = resolve_appended_text(appends) {
+        out.push('\n');
+        out.push_str(&extra);
     }
     out
+}
+
+/// Parses `<TOOL>=<TEXT>` tool description appends, splitting on the first `=` and validating tool names.
+pub fn parse_tool_description_appends(entries: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let known = KNOWN_TOOL_NAMES.join(", ");
+    for raw in entries {
+        let Some((tool_raw, text_raw)) = raw.split_once('=') else {
+            return Err(format!(
+                "invalid --append-tool-description {raw:?}: expected <tool>=<text> (known tools: {known})"
+            ));
+        };
+        let tool = tool_raw.trim();
+        if !KNOWN_TOOL_NAMES.contains(&tool) {
+            return Err(format!(
+                "unknown tool {tool:?} in --append-tool-description (known tools: {known})"
+            ));
+        }
+        let text = text_raw.trim();
+        if text.is_empty() {
+            continue;
+        }
+        map.entry(tool.to_string())
+            .and_modify(|existing| {
+                existing.push('\n');
+                existing.push_str(text);
+            })
+            .or_insert_with(|| text.to_string());
+    }
+    Ok(map)
 }
 
 static ID_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -910,6 +969,7 @@ mod tests {
         assert_eq!(cfg.mcp_path, "/api");
         assert_eq!(cfg.server_name, DEFAULT_SERVER_NAME);
         assert_eq!(cfg.instructions, DEFAULT_INSTRUCTIONS);
+        assert!(cfg.tool_description_appends.is_empty());
         assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(300)));
 
         let inst_cli = Cli::parse_from_slice(&[
@@ -919,10 +979,31 @@ mod tests {
             "Use rg and fd.",
             "--append-instructions",
             "Use jq.",
+            "--append-tool-description",
+            "run_command=Available: rg, jq.",
+            "--append-tool-description=run_command=Set FOO=1 BAR=2.",
         ])
         .unwrap();
         let inst_cfg = ServerConfig::from_cli(inst_cli).unwrap();
         assert_eq!(inst_cfg.instructions, "Custom base.\nUse rg and fd.\nUse jq.");
+        assert_eq!(
+            inst_cfg
+                .tool_description_appends
+                .get("run_command")
+                .map(String::as_str),
+            Some("Available: rg, jq.\nSet FOO=1 BAR=2.")
+        );
+
+        for bad_desc in [
+            vec!["--append-tool-description", "missing equals"],
+            vec!["--append-tool-description", "unknown_tool=hello"],
+        ] {
+            let bad_desc_cli = Cli::parse_from_slice(&bad_desc).unwrap();
+            assert!(
+                ServerConfig::from_cli(bad_desc_cli).is_err(),
+                "expected err for {bad_desc:?}"
+            );
+        }
 
         let bad_cli = Cli::parse_from_slice(&["--block-pattern", "["]).unwrap();
         assert!(ServerConfig::from_cli(bad_cli).is_err());
@@ -938,6 +1019,15 @@ mod tests {
 
     #[test]
     fn test_resolve_instructions() {
+        assert_eq!(resolve_appended_text(&[]), None);
+        assert_eq!(
+            resolve_appended_text(&["  ".to_string(), "\n\t".to_string()]),
+            None
+        );
+        assert_eq!(
+            resolve_appended_text(&["  line 1  ".to_string(), "".to_string(), "line 2".to_string()]),
+            Some("line 1\nline 2".to_string())
+        );
         assert_eq!(resolve_instructions(None, &[]), DEFAULT_INSTRUCTIONS);
         assert_eq!(resolve_instructions(Some("   "), &[]), DEFAULT_INSTRUCTIONS);
         assert_eq!(
@@ -966,6 +1056,35 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_tool_description_appends() {
+        assert!(parse_tool_description_appends(&[]).unwrap().is_empty());
+
+        let parsed = parse_tool_description_appends(&[
+            "run_command=   ".to_string(),
+            " run_command = Available: rg, jq. ".to_string(),
+            "run_command=Set FOO=1 BAR=2".to_string(),
+            "get_task_status=Poll every 5s.".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.get("run_command").map(String::as_str),
+            Some("Available: rg, jq.\nSet FOO=1 BAR=2")
+        );
+        assert_eq!(
+            parsed.get("get_task_status").map(String::as_str),
+            Some("Poll every 5s.")
+        );
+        assert_eq!(parsed.len(), 2);
+
+        for bad in ["no_equals", "   ", "run_cmd=legacy", "=missing_tool"] {
+            assert!(
+                parse_tool_description_appends(&[bad.to_string()]).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_cli_env_flags_and_errors() {
         let env_map = |k: &str| match k {
             "MCPRUN_ADDR" => Some("0.0.0.0:9000".to_string()),
@@ -973,6 +1092,7 @@ mod tests {
             "MCPRUN_NAME" => Some("env-srv".to_string()),
             "MCPRUN_INSTRUCTIONS" => Some("Env instructions.".to_string()),
             "MCPRUN_APPEND_INSTRUCTIONS" => Some("Env append.".to_string()),
+            "MCPRUN_APPEND_TOOL_DESCRIPTION" => Some("run_command=Env desc.".to_string()),
             "MCPRUN_TOKEN" => Some("env-secret".to_string()),
             "MCPRUN_SHELL" => Some("/bin/sh".to_string()),
             "MCPRUN_TIMEOUT" => Some("45".to_string()),
@@ -991,6 +1111,9 @@ mod tests {
                 "--append-instructions",
                 "CLI append 1.",
                 "--append-instructions=CLI append 2.",
+                "--append-tool-description",
+                "run_command=CLI desc 1.",
+                "--append-tool-description=run_command=Set FOO=1.",
                 "--token=cli-secret",
                 "--block-pattern",
                 "foo",
@@ -1010,6 +1133,14 @@ mod tests {
         assert_eq!(
             cli.append_instructions,
             vec!["Env append.", "CLI append 1.", "CLI append 2."]
+        );
+        assert_eq!(
+            cli.append_tool_description,
+            vec![
+                "run_command=Env desc.",
+                "run_command=CLI desc 1.",
+                "run_command=Set FOO=1.",
+            ]
         );
         assert_eq!(cli.token.as_deref(), Some("cli-secret"));
         assert_eq!(cli.shell.as_deref(), Some("/bin/sh"));
@@ -1033,6 +1164,10 @@ mod tests {
             Some("Env instructions.")
         );
         assert_eq!(env_only_cli.append_instructions, vec!["Env append."]);
+        assert_eq!(
+            env_only_cli.append_tool_description,
+            vec!["run_command=Env desc."]
+        );
 
         let flag_cli = Cli::parse_from_slice(&[
             "--path=/p",
@@ -1061,6 +1196,7 @@ mod tests {
                 if s.contains("--addr")
                     && s.contains("--instructions")
                     && s.contains("--append-instructions")
+                    && s.contains("--append-tool-description")
         ));
         let ver = Cli::parse_with_env(["-V".to_string()], |_| None).unwrap();
         assert!(matches!(ver, CliAction::PrintAndExit(s) if s.contains(env!("CARGO_PKG_VERSION"))));
