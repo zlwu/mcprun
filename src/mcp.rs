@@ -1,6 +1,6 @@
 use crate::config::{
     DEFAULT_INSTRUCTIONS, DEFAULT_RUN_OUTPUT_MAX_BYTES, DEFAULT_RUN_TAIL_LINES, DEFAULT_WAIT_SEC,
-    ShellCommand, TailLines, WaitSec,
+    ShellCommand, TailLines, WaitSec, merge_tool_description_appends,
 };
 use crate::json::{
     JsonValue, obj_opt_i64, obj_opt_str, obj_opt_u64, obj_opt_usize, obj_req_str,
@@ -98,6 +98,7 @@ pub struct McpDispatcher {
     tasks: Arc<TaskManager>,
     server_name: String,
     instructions: String,
+    tool_description_appends: BTreeMap<String, String>,
     tools_json: String,
 }
 
@@ -130,11 +131,21 @@ impl McpDispatcher {
             tasks,
             server_name,
             instructions,
+            tool_description_appends: tool_description_appends.clone(),
             tools_json,
         }
     }
 
     pub fn handle_request(&self, msg: JsonRpcMessage) -> JsonValue {
+        self.handle_request_with_tool_appends(msg, None)
+    }
+
+    /// Like `handle_request`, with per-request tool description appends layered after the server-level ones.
+    pub fn handle_request_with_tool_appends(
+        &self,
+        msg: JsonRpcMessage,
+        extra_tool_descriptions: Option<&BTreeMap<String, String>>,
+    ) -> JsonValue {
         if let Err((code, err_msg)) = validate_rpc_request(&msg) {
             return rpc_error(msg.id, code, err_msg);
         }
@@ -144,10 +155,23 @@ impl McpDispatcher {
             "ping" => rpc_result(msg.id, JsonValue::object(vec![])),
             "tools/list" => rpc_result(
                 msg.id,
-                JsonValue::object(vec![("tools", JsonValue::Raw(self.tools_json.clone()))]),
+                JsonValue::object(vec![(
+                    "tools",
+                    JsonValue::Raw(self.tools_json_for(extra_tool_descriptions)),
+                )]),
             ),
             "tools/call" => self.handle_tools_call(msg.id, msg.params),
             other => rpc_error(msg.id, -32601, format!("method not found: {other}")),
+        }
+    }
+
+    fn tools_json_for(&self, extra: Option<&BTreeMap<String, String>>) -> String {
+        match extra.filter(|m| !m.is_empty()) {
+            None => self.tools_json.clone(),
+            Some(extra) => {
+                let merged = merge_tool_description_appends(&self.tool_description_appends, extra);
+                build_tool_definitions_json(self.tasks.shell(), &merged)
+            }
         }
     }
 
@@ -537,6 +561,57 @@ mod tests {
         for i in 2..4 {
             assert_eq!(tools[i]["description"], arr[i]["description"]);
         }
+    }
+
+    #[test]
+    fn test_handle_request_with_tool_appends() {
+        let shell = ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        };
+        let mgr = Arc::new(TaskManager::new(TaskConfig {
+            shell,
+            default_timeout_sec: 10,
+            max_concurrent: 2,
+            max_tasks: 10,
+            task_ttl: Duration::from_secs(60),
+            filter: CommandFilter::new(false, &[]).unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        }));
+        let cli = BTreeMap::from([
+            ("run_command".to_string(), "cli".to_string()),
+            ("get_task_status".to_string(), "cli-only".to_string()),
+        ]);
+        let d = McpDispatcher::with_options(mgr, "mcprun".into(), DEFAULT_INSTRUCTIONS.into(), &cli);
+        let descs = |extra: Option<&BTreeMap<String, String>>| -> Vec<String> {
+            let req = JsonRpcMessage::from_json(
+                parse_json(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap(),
+            )
+            .unwrap();
+            let resp = d.handle_request_with_tool_appends(req, extra);
+            let parsed = parse_json(resp.to_json_string().as_bytes()).unwrap();
+            parsed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["description"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let base = descs(None);
+        assert!(base[0].ends_with("\ncli"));
+        assert_eq!(descs(Some(&BTreeMap::new())), base);
+
+        let extra = BTreeMap::from([
+            ("run_command".to_string(), "query".to_string()),
+            ("list_tasks".to_string(), "q-only".to_string()),
+        ]);
+        let with = descs(Some(&extra));
+        assert_eq!(with[0], format!("{}\nquery", base[0]));
+        assert_eq!(with[1], base[1]);
+        assert_eq!(with[2], base[2]);
+        assert_eq!(with[3], format!("{}\nq-only", base[3]));
+        assert_eq!(descs(None), base);
     }
 
     #[test]

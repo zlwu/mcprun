@@ -1,12 +1,12 @@
 use crate::ansi::{Logger, format_duration_brief};
-use crate::config::generate_id;
+use crate::config::{KNOWN_TOOL_NAMES, append_tool_description_entry, generate_id};
 use crate::json::{JsonValue, parse_json};
 use crate::mcp::{
     JsonRpcMessage, McpDispatcher, is_notification, rpc_error, validate_rpc_request,
 };
 use crate::sync::{PollOutcome, ShutdownSignal, is_tcp_peer_closed, poll_fd_or_wake};
 use crate::task::TaskManager;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -23,6 +23,7 @@ const ALLOW_METHODS: &str = "GET, POST, DELETE, OPTIONS";
 #[derive(Debug, Clone)]
 struct McpSession {
     last_seen: Instant,
+    tool_description_appends: BTreeMap<String, String>,
 }
 
 pub struct SessionStore {
@@ -39,23 +40,31 @@ impl SessionStore {
     }
 
     pub fn create(&self) -> String {
+        self.create_with_tool_appends(BTreeMap::new())
+    }
+
+    pub fn create_with_tool_appends(&self, tool_description_appends: BTreeMap<String, String>) -> String {
         let id = generate_id("mcp");
-        let now = Instant::now();
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.clone(), McpSession { last_seen: now });
+        self.sessions.lock().unwrap().insert(
+            id.clone(),
+            McpSession {
+                last_seen: Instant::now(),
+                tool_description_appends,
+            },
+        );
         id
     }
 
     pub fn touch(&self, id: &str) -> bool {
+        self.touch_with_tool_appends(id).is_some()
+    }
+
+    /// Refreshes the session and returns the tool description appends recorded at `initialize`.
+    pub fn touch_with_tool_appends(&self, id: &str) -> Option<BTreeMap<String, String>> {
         let mut map = self.sessions.lock().unwrap();
-        if let Some(sess) = map.get_mut(id) {
-            sess.last_seen = Instant::now();
-            true
-        } else {
-            false
-        }
+        let sess = map.get_mut(id)?;
+        sess.last_seen = Instant::now();
+        Some(sess.tool_description_appends.clone())
     }
 
     pub fn delete(&self, id: &str) -> bool {
@@ -353,26 +362,86 @@ pub fn parse_rpc_payload(raw: &[u8]) -> Result<(Vec<JsonRpcMessage>, bool), Json
     Ok((vec![single], false))
 }
 
+fn percent_decode_query_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'+' => out.push(b' '),
+            b'%' => {
+                out.push(decode_percent_byte(bytes, idx)?);
+                idx += 2;
+            }
+            b => out.push(b),
+        }
+        idx += 1;
+    }
+    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in query component {raw:?}"))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    char::from(b).to_digit(16).map(|d| d as u8)
+}
+
+fn decode_percent_byte(bytes: &[u8], idx: usize) -> Result<u8, String> {
+    let digit = |off: usize| bytes.get(idx + off).copied().and_then(hex_nibble);
+    match (digit(1), digit(2)) {
+        (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
+        _ => Err("invalid percent-encoding in query string".to_string()),
+    }
+}
+
+fn apply_query_pair(map: &mut BTreeMap<String, String>, pair: &str) -> Result<(), String> {
+    let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+    let key = percent_decode_query_component(raw_key)?;
+    let val = percent_decode_query_component(raw_val)?;
+    if let Some(tool) = KNOWN_TOOL_NAMES.iter().find(|&&name| name == key.trim()) {
+        append_tool_description_entry(map, tool, &val);
+    }
+    Ok(())
+}
+
+/// Parses `?<tool>=<text>&...` from a request URI into per-tool description appends.
+/// Unknown keys are ignored; malformed percent-encoding is an error.
+pub fn parse_tool_description_query(uri: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    if let Some((_, query)) = uri.split_once('?') {
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            apply_query_pair(&mut map, pair)?;
+        }
+    }
+    Ok(map)
+}
+
+type ToolAppends = BTreeMap<String, String>;
+
 fn resolve_post_session(
     sessions: &SessionStore,
     headers: &[(String, String)],
     has_init: bool,
-) -> Result<String, &'static str> {
-    let req_sid = header_lookup(headers, MCP_SESSION_HEADER);
-    if !req_sid.is_empty() && !has_init && !sessions.touch(req_sid) {
-        return Err("unknown or terminated Mcp-Session-Id");
-    }
+    query_appends: &ToolAppends,
+) -> Result<(String, ToolAppends), &'static str> {
     if has_init {
-        Ok(sessions.create())
-    } else {
-        Ok(req_sid.to_string())
+        let sid = sessions.create_with_tool_appends(query_appends.clone());
+        return Ok((sid, query_appends.clone()));
     }
+    let req_sid = header_lookup(headers, MCP_SESSION_HEADER);
+    if req_sid.is_empty() {
+        return Ok((String::new(), query_appends.clone()));
+    }
+    let mut effective = sessions
+        .touch_with_tool_appends(req_sid)
+        .ok_or("unknown or terminated Mcp-Session-Id")?;
+    effective.extend(query_appends.clone());
+    Ok((req_sid.to_string(), effective))
 }
 
 fn dispatch_rpc_messages(
     state: &AppState,
     messages: Vec<JsonRpcMessage>,
     session_id: &str,
+    tool_appends: Option<&ToolAppends>,
 ) -> Vec<JsonValue> {
     let mut responses = Vec::with_capacity(messages.len());
     let mut methods = Vec::with_capacity(messages.len());
@@ -389,7 +458,7 @@ fn dispatch_rpc_messages(
         if is_notification(&msg) {
             continue;
         }
-        let resp = state.dispatcher.handle_request(msg);
+        let resp = state.dispatcher.handle_request_with_tool_appends(msg, tool_appends);
         if state.verbose
             && method_name == "initialize"
             && let Some(res) = resp.get("result")
@@ -437,6 +506,10 @@ fn build_post_response(responses: Vec<JsonValue>, is_batch: bool, session_id: &s
 }
 
 fn handle_mcp_post(state: &AppState, req: HttpRequest) -> HttpResponse {
+    let query_appends = match parse_tool_description_query(&req.uri) {
+        Ok(map) => map,
+        Err(msg) => return HttpResponse::json(400, "Bad Request", &error_json(&msg)),
+    };
     let (messages, is_batch) = match parse_rpc_payload(&req.body) {
         Ok(parsed) => parsed,
         Err(err_val) => return HttpResponse::json(400, "Bad Request", &err_val),
@@ -448,12 +521,18 @@ fn handle_mcp_post(state: &AppState, req: HttpRequest) -> HttpResponse {
             && m.method.as_deref() == Some("initialize")
     });
 
-    let resp_session_id = match resolve_post_session(&state.sessions, &req.headers, has_initialize) {
-        Ok(sid) => sid,
-        Err(msg) => return HttpResponse::json(404, "Not Found", &error_json(msg)),
-    };
+    let (resp_session_id, effective_appends) =
+        match resolve_post_session(&state.sessions, &req.headers, has_initialize, &query_appends) {
+            Ok(resolved) => resolved,
+            Err(msg) => return HttpResponse::json(404, "Not Found", &error_json(msg)),
+        };
 
-    let responses = dispatch_rpc_messages(state, messages, &resp_session_id);
+    let responses = dispatch_rpc_messages(
+        state,
+        messages,
+        &resp_session_id,
+        (!effective_appends.is_empty()).then_some(&effective_appends),
+    );
     build_post_response(responses, is_batch, &resp_session_id)
 }
 
@@ -906,6 +985,55 @@ fn handle_sse_connection(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_parse_tool_description_query() {
+        let parse = |q: &str| parse_tool_description_query(&format!("/mcp{q}")).unwrap();
+        for q in ["", "?", "?&&", "?x=1", "?run_cmd=legacy"] {
+            assert!(parse(q).is_empty(), "{q}");
+        }
+        let one = parse("?run_command=a+b%20c%0Ad%3De%26f%2Bg%E4%B8%AD%E6%96%87");
+        assert_eq!(one["run_command"], "a b c\nd=e&f+g中文");
+        let repeated = parse("?run_command=hint+1&run_command=hint%202");
+        assert_eq!(repeated["run_command"], "hint 1\nhint 2");
+        let multi = parse("?run_command=a&get_task_status=b&cancel_task=c&list_tasks=d");
+        assert_eq!(multi.len(), 4);
+        assert_eq!(multi["list_tasks"], "d");
+        for q in ["?run_command=&run_command=%20%20", "?run_command"] {
+            assert!(parse(q).is_empty(), "{q}");
+        }
+        let mixed = parse("?x=1&run_cmd=legacy&run_command=ok");
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed["run_command"], "ok");
+        let lower = parse("?run_command=%e4%b8%ad");
+        assert_eq!(lower["run_command"], "中");
+        for bad in [
+            "?run_command=%",
+            "?run_command=%2",
+            "?run_command=%ZZ",
+            "?run_command=%2G",
+            "?%ZZ=ok",
+            "?run_command=%FF",
+        ] {
+            assert!(
+                parse_tool_description_query(&format!("/mcp{bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_store_tool_appends() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let appends = BTreeMap::from([("run_command".to_string(), "A".to_string())]);
+        let sid = store.create_with_tool_appends(appends.clone());
+        assert_eq!(store.touch_with_tool_appends(&sid), Some(appends));
+        let plain = store.create();
+        assert_eq!(store.touch_with_tool_appends(&plain), Some(BTreeMap::new()));
+        assert_eq!(store.touch_with_tool_appends("missing"), None);
+        store.delete(&sid);
+        assert_eq!(store.touch_with_tool_appends(&sid), None);
+    }
 
     #[test]
     fn test_session_store_prune() {

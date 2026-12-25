@@ -715,18 +715,35 @@ pub fn parse_tool_description_appends(entries: &[String]) -> Result<BTreeMap<Str
                 "unknown tool {tool:?} in --append-tool-description (known tools: {known})"
             ));
         }
-        let text = text_raw.trim();
-        if text.is_empty() {
-            continue;
-        }
-        map.entry(tool.to_string())
-            .and_modify(|existing| {
-                existing.push('\n');
-                existing.push_str(text);
-            })
-            .or_insert_with(|| text.to_string());
+        append_tool_description_entry(&mut map, tool, text_raw);
     }
     Ok(map)
+}
+
+/// Appends trimmed `text_raw` to `tool`'s entry (newline-joined); blank text is ignored.
+pub fn append_tool_description_entry(map: &mut BTreeMap<String, String>, tool: &str, text_raw: &str) {
+    let text = text_raw.trim();
+    if text.is_empty() {
+        return;
+    }
+    map.entry(tool.to_string())
+        .and_modify(|existing| {
+            existing.push('\n');
+            existing.push_str(text);
+        })
+        .or_insert_with(|| text.to_string());
+}
+
+/// Merges per-request tool description appends on top of the server-level ones.
+pub fn merge_tool_description_appends(
+    base: &BTreeMap<String, String>,
+    extra: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut merged = base.clone();
+    for (tool, text) in extra {
+        append_tool_description_entry(&mut merged, tool, text);
+    }
+    merged
 }
 
 static ID_FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1082,6 +1099,37 @@ mod tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_merge_tool_description_appends() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        assert!(merge_tool_description_appends(&map(&[]), &map(&[])).is_empty());
+        let base = map(&[("run_command", "cli"), ("list_tasks", "only-cli")]);
+        assert_eq!(merge_tool_description_appends(&base, &map(&[])), base);
+        assert_eq!(
+            merge_tool_description_appends(&map(&[]), &map(&[("run_command", "  q  ")])),
+            map(&[("run_command", "q")])
+        );
+        let merged = merge_tool_description_appends(
+            &base,
+            &map(&[
+                ("run_command", " query "),
+                ("cancel_task", "only-query"),
+                ("get_task_status", "   "),
+            ]),
+        );
+        assert_eq!(
+            merged,
+            map(&[
+                ("run_command", "cli\nquery"),
+                ("list_tasks", "only-cli"),
+                ("cancel_task", "only-query"),
+            ])
+        );
+        assert_eq!(base.get("run_command").map(String::as_str), Some("cli"));
     }
 
     #[test]
