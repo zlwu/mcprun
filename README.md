@@ -44,6 +44,25 @@ By default, `mcprun` listens on `http://127.0.0.1:8765/mcp`.
 }
 ```
 
+### Per-Client Tool Description via Query Parameters
+
+Append text to a tool's description per client by adding query parameters named after the tool to the endpoint URL (`run_command`, `get_task_status`, `cancel_task`, `list_tasks`):
+
+```json
+{
+  "mcpServers": {
+    "mcprun": {
+      "httpUrl": "http://127.0.0.1:8765/mcp?run_command=Available+CLI+tools%3A+rg%2C+jq."
+    }
+  }
+}
+```
+
+- Values are URL-encoded (`+` / `%20` for spaces, `%0A` for newlines); malformed encoding returns `400 Bad Request`.
+- A key may repeat; values are joined with newlines. Unknown keys and blank values are ignored.
+- Final order: built-in description, then `--append-tool-description`, then the query value.
+- The query given at `initialize` is remembered for that session; a query on a later request overrides it per tool.
+
 ## Exposed MCP Tools
 
 All tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false` in `tools/list` annotations to avoid repetitive client approval prompts.

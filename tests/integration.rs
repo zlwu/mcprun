@@ -93,6 +93,15 @@ fn send_req(
 }
 
 fn post_mcp(app: &AppState, session_id: Option<&str>, body: &str) -> (u16, Option<String>, Vec<u8>) {
+    post_mcp_uri(app, "/mcp", session_id, body)
+}
+
+fn post_mcp_uri(
+    app: &AppState,
+    uri: &str,
+    session_id: Option<&str>,
+    body: &str,
+) -> (u16, Option<String>, Vec<u8>) {
     let mut headers = vec![
         ("Content-Type", "application/json"),
         ("Accept", "application/json, text/event-stream"),
@@ -100,7 +109,7 @@ fn post_mcp(app: &AppState, session_id: Option<&str>, body: &str) -> (u16, Optio
     if let Some(sid) = session_id {
         headers.push(("Mcp-Session-Id", sid));
     }
-    let resp = send_req(app, "POST", "/mcp", headers, body);
+    let resp = send_req(app, "POST", uri, headers, body);
     let sid_out = resp.header("Mcp-Session-Id");
     let sid_opt = (!sid_out.is_empty()).then(|| sid_out.to_string());
     (resp.status, sid_opt, resp.body)
@@ -114,6 +123,37 @@ fn post_json_str(app: &AppState, session_id: Option<&str>, body: &str) -> (u16, 
         parse_json(&bytes).unwrap()
     };
     (status, sid_out, val)
+}
+
+fn make_app_from_cli(args: &[&str]) -> Arc<AppState> {
+    let cli = Cli::parse_from_slice(args).unwrap();
+    let cfg = ServerConfig::from_cli(cli).unwrap();
+    let tasks = Arc::new(TaskManager::new(TaskConfig {
+        shell: cfg.shell,
+        default_timeout_sec: cfg.default_timeout_sec,
+        max_concurrent: cfg.max_concurrent,
+        max_tasks: cfg.max_tasks,
+        task_ttl: cfg.task_ttl,
+        filter: cfg.filter,
+        logger: Logger::disabled(),
+        verbose: cfg.verbose,
+    }));
+    let dispatcher = Arc::new(McpDispatcher::with_options(
+        Arc::clone(&tasks),
+        cfg.server_name,
+        cfg.instructions,
+        &cfg.tool_description_appends,
+    ));
+    Arc::new(AppState {
+        dispatcher,
+        tasks,
+        sessions: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
+        mcp_path: cfg.mcp_path,
+        auth_token: cfg.auth_token,
+        shutdown: ShutdownSignal::new().unwrap(),
+        logger: Logger::disabled(),
+        verbose: false,
+    })
 }
 
 fn parse_tool_json(resp: &JsonValue) -> (JsonValue, bool) {
@@ -1129,37 +1169,6 @@ fn test_default_bash_schema_instructions_and_multiline_script() {
 
 #[test]
 fn test_custom_and_appended_instructions_initialize() {
-    let make_app_from_cli = |args: &[&str]| {
-        let cli = Cli::parse_from_slice(args).unwrap();
-        let cfg = ServerConfig::from_cli(cli).unwrap();
-        let tasks = Arc::new(TaskManager::new(TaskConfig {
-            shell: cfg.shell,
-            default_timeout_sec: cfg.default_timeout_sec,
-            max_concurrent: cfg.max_concurrent,
-            max_tasks: cfg.max_tasks,
-            task_ttl: cfg.task_ttl,
-            filter: cfg.filter,
-            logger: Logger::disabled(),
-            verbose: cfg.verbose,
-        }));
-        let dispatcher = Arc::new(McpDispatcher::with_options(
-            Arc::clone(&tasks),
-            cfg.server_name,
-            cfg.instructions,
-            &cfg.tool_description_appends,
-        ));
-        Arc::new(AppState {
-            dispatcher,
-            tasks,
-            sessions: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
-            mcp_path: cfg.mcp_path,
-            auth_token: cfg.auth_token,
-            shutdown: ShutdownSignal::new().unwrap(),
-            logger: Logger::disabled(),
-            verbose: false,
-        })
-    };
-
     let init_payload = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1.0"}}}"#;
 
     let app_append = make_app_from_cli(&[
@@ -1192,37 +1201,6 @@ fn test_custom_and_appended_instructions_initialize() {
 
 #[test]
 fn test_append_tool_description_in_tools_list() {
-    let make_app_from_cli = |args: &[&str]| {
-        let cli = Cli::parse_from_slice(args).unwrap();
-        let cfg = ServerConfig::from_cli(cli).unwrap();
-        let tasks = Arc::new(TaskManager::new(TaskConfig {
-            shell: cfg.shell,
-            default_timeout_sec: cfg.default_timeout_sec,
-            max_concurrent: cfg.max_concurrent,
-            max_tasks: cfg.max_tasks,
-            task_ttl: cfg.task_ttl,
-            filter: cfg.filter,
-            logger: Logger::disabled(),
-            verbose: cfg.verbose,
-        }));
-        let dispatcher = Arc::new(McpDispatcher::with_options(
-            Arc::clone(&tasks),
-            cfg.server_name,
-            cfg.instructions,
-            &cfg.tool_description_appends,
-        ));
-        Arc::new(AppState {
-            dispatcher,
-            tasks,
-            sessions: Arc::new(SessionStore::new(DEFAULT_SESSION_TTL)),
-            mcp_path: cfg.mcp_path,
-            auth_token: cfg.auth_token,
-            shutdown: ShutdownSignal::new().unwrap(),
-            logger: Logger::disabled(),
-            verbose: false,
-        })
-    };
-
     let list_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     let base_app = make_app_from_cli(&[]);
     let (status, _, base_body) = post_json_str(&base_app, None, list_req);
@@ -1256,4 +1234,107 @@ fn test_append_tool_description_in_tools_list() {
     for i in 2..4 {
         assert_eq!(extra_tools[i]["description"], base_tools[i]["description"]);
     }
+}
+
+const LIST_REQ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+const INIT_REQ: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+
+fn list_descriptions(app: &AppState, uri: &str, sid: Option<&str>) -> Vec<String> {
+    let (status, _, bytes) = post_mcp_uri(app, uri, sid, LIST_REQ);
+    assert_eq!(status, 200, "uri={uri}");
+    parse_json(&bytes).unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["description"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn init_session(app: &AppState, uri: &str) -> String {
+    let (status, sid, _) = post_mcp_uri(app, uri, None, INIT_REQ);
+    assert_eq!(status, 200);
+    sid.unwrap()
+}
+
+#[test]
+fn test_query_param_append_tool_description() {
+    let app = make_app_from_cli(&[]);
+    let base = list_descriptions(&app, "/mcp", None);
+
+    // 1. Stateless query appends only to the named tool and does not leak into later requests
+    let d = list_descriptions(&app, "/mcp?run_command=Use+rg", None);
+    assert_eq!(d[0], format!("{}\nUse rg", base[0]));
+    assert_eq!(d[1..], base[1..]);
+    assert_eq!(list_descriptions(&app, "/mcp", None), base);
+
+    // 2. Multiple tools, repeated keys, encodings, unknown keys ignored
+    let d = list_descriptions(
+        &app,
+        "/mcp?x=1&run_cmd=ignored&run_command=a%3Db%26c%2Bd&run_command=%E4%B8%AD%E6%96%87%0Aline2&list_tasks=Q",
+        None,
+    );
+    assert_eq!(d[0], format!("{}\na=b&c+d\n中文\nline2", base[0]));
+    assert_eq!(d[1], base[1]);
+    assert_eq!(d[3], format!("{}\nQ", base[3]));
+
+    // 3. Layering after CLI --append-tool-description: base, cli, query
+    let cli_app = make_app_from_cli(&["--append-tool-description", "run_command=cli"]);
+    let d = list_descriptions(&cli_app, "/mcp?run_command=query", None);
+    assert!(d[0].ends_with("\ncli\nquery"), "{}", d[0]);
+
+    // 4. Sessions: same URL on every request does not duplicate
+    let sid = init_session(&app, "/mcp?run_command=HintA");
+    let expected_a = format!("{}\nHintA", base[0]);
+    assert_eq!(list_descriptions(&app, "/mcp?run_command=HintA", Some(&sid))[0], expected_a);
+    // ...query dropped after initialize falls back to the session's value
+    assert_eq!(list_descriptions(&app, "/mcp", Some(&sid))[0], expected_a);
+    // ...a per-request query overrides only that tool
+    let d = list_descriptions(&app, "/mcp?run_command=HintB", Some(&sid));
+    assert_eq!(d[0], format!("{}\nHintB", base[0]));
+    let d = list_descriptions(&app, "/mcp?get_task_status=Poll5s", Some(&sid));
+    assert_eq!(d[0], expected_a);
+    assert_eq!(d[1], format!("{}\nPoll5s", base[1]));
+    assert_eq!(list_descriptions(&app, "/mcp", Some(&sid))[0], expected_a);
+
+    // 5. Sessions are isolated from each other
+    let alpha = init_session(&app, "/mcp?run_command=Alpha");
+    let beta = init_session(&app, "/mcp?run_command=Beta");
+    assert!(list_descriptions(&app, "/mcp", Some(&alpha))[0].ends_with("\nAlpha"));
+    assert!(list_descriptions(&app, "/mcp", Some(&beta))[0].ends_with("\nBeta"));
+    assert_eq!(list_descriptions(&app, "/mcp", None), base);
+
+    // 6. Malformed percent-encoding -> 400
+    let (status, _, bytes) = post_mcp_uri(&app, "/mcp?run_command=%ZZ", None, LIST_REQ);
+    assert_eq!(status, 400);
+    assert!(parse_json(&bytes).unwrap()["error"].as_str().unwrap().contains("percent"));
+}
+
+#[test]
+fn test_query_param_append_tool_description_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cfg = ServerConfig::from_cli(Cli {
+        addr: addr.to_string(),
+        ..Cli::default()
+    })
+    .unwrap();
+    let shutdown = ShutdownSignal::new().unwrap();
+    let srv_shutdown = shutdown.clone();
+    let srv = std::thread::spawn(move || {
+        run_server_with_listener(cfg, listener, srv_shutdown, Duration::from_secs(30), Logger::disabled())
+    });
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST /mcp?run_command=From+TCP HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LIST_REQ}",
+        LIST_REQ.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("200 OK") && text.contains("\\nFrom TCP"), "{text}");
+
+    shutdown.trigger();
+    assert!(srv.join().unwrap().is_ok());
 }
