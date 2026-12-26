@@ -56,7 +56,12 @@ impl SessionStore {
     }
 
     pub fn touch(&self, id: &str) -> bool {
-        self.touch_with_tool_appends(id).is_some()
+        let mut map = self.sessions.lock().unwrap();
+        let Some(sess) = map.get_mut(id) else {
+            return false;
+        };
+        sess.last_seen = Instant::now();
+        true
     }
 
     /// Refreshes the session and returns the tool description appends recorded at `initialize`.
@@ -377,7 +382,7 @@ fn percent_decode_query_component(raw: &str) -> Result<String, String> {
         }
         idx += 1;
     }
-    String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in query component {raw:?}"))
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in query string".to_string())
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -395,10 +400,11 @@ fn decode_percent_byte(bytes: &[u8], idx: usize) -> Result<u8, String> {
 fn apply_query_pair(map: &mut BTreeMap<String, String>, pair: &str) -> Result<(), String> {
     let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
     let key = percent_decode_query_component(raw_key)?;
+    let Some(&tool) = KNOWN_TOOL_NAMES.iter().find(|&&name| name == key.trim()) else {
+        return Ok(());
+    };
     let val = percent_decode_query_component(raw_val)?;
-    if let Some(tool) = KNOWN_TOOL_NAMES.iter().find(|&&name| name == key.trim()) {
-        append_tool_description_entry(map, tool, &val);
-    }
+    append_tool_description_entry(map, tool, &val);
     Ok(())
 }
 
@@ -420,20 +426,20 @@ fn resolve_post_session(
     sessions: &SessionStore,
     headers: &[(String, String)],
     has_init: bool,
-    query_appends: &ToolAppends,
+    query_appends: ToolAppends,
 ) -> Result<(String, ToolAppends), &'static str> {
     if has_init {
         let sid = sessions.create_with_tool_appends(query_appends.clone());
-        return Ok((sid, query_appends.clone()));
+        return Ok((sid, query_appends));
     }
     let req_sid = header_lookup(headers, MCP_SESSION_HEADER);
     if req_sid.is_empty() {
-        return Ok((String::new(), query_appends.clone()));
+        return Ok((String::new(), query_appends));
     }
     let mut effective = sessions
         .touch_with_tool_appends(req_sid)
         .ok_or("unknown or terminated Mcp-Session-Id")?;
-    effective.extend(query_appends.clone());
+    effective.extend(query_appends);
     Ok((req_sid.to_string(), effective))
 }
 
@@ -522,7 +528,7 @@ fn handle_mcp_post(state: &AppState, req: HttpRequest) -> HttpResponse {
     });
 
     let (resp_session_id, effective_appends) =
-        match resolve_post_session(&state.sessions, &req.headers, has_initialize, &query_appends) {
+        match resolve_post_session(&state.sessions, &req.headers, has_initialize, query_appends) {
             Ok(resolved) => resolved,
             Err(msg) => return HttpResponse::json(404, "Not Found", &error_json(msg)),
         };
@@ -1007,6 +1013,13 @@ mod tests {
         assert_eq!(mixed["run_command"], "ok");
         let lower = parse("?run_command=%e4%b8%ad");
         assert_eq!(lower["run_command"], "中");
+        let ignored = parse("?x=%ZZ&note=100%&run_command=ok");
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored["run_command"], "ok");
+        assert_eq!(
+            parse_tool_description_query("/mcp?run_command=%FF").unwrap_err(),
+            "invalid UTF-8 in query string"
+        );
         for bad in [
             "?run_command=%",
             "?run_command=%2",

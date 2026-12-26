@@ -739,8 +739,8 @@ pub fn merge_tool_description_appends(
     base: &BTreeMap<String, String>,
     extra: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let mut merged = base.clone();
-    for (tool, text) in extra {
+    let mut merged = BTreeMap::new();
+    for (tool, text) in base.iter().chain(extra.iter()) {
         append_tool_description_entry(&mut merged, tool, text);
     }
     merged
@@ -1130,6 +1130,15 @@ mod tests {
             ])
         );
         assert_eq!(base.get("run_command").map(String::as_str), Some("cli"));
+
+        let messy = map(&[("run_command", "  cli  "), ("get_task_status", "   ")]);
+        assert_eq!(
+            merge_tool_description_appends(
+                &messy,
+                &map(&[("run_command", "query"), ("get_task_status", "status")])
+            ),
+            map(&[("run_command", "cli\nquery"), ("get_task_status", "status")])
+        );
     }
 
     #[test]

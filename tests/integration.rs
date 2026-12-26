@@ -1303,7 +1303,9 @@ fn test_query_param_append_tool_description() {
     assert!(list_descriptions(&app, "/mcp", Some(&beta))[0].ends_with("\nBeta"));
     assert_eq!(list_descriptions(&app, "/mcp", None), base);
 
-    // 6. Malformed percent-encoding -> 400
+    // 6. Malformed percent-encoding -> 400 (but only for known keys' values)
+    let d = list_descriptions(&app, "/mcp?x=%ZZ&note=100%&run_command=ok", None);
+    assert_eq!(d[0], format!("{}\nok", base[0]));
     let (status, _, bytes) = post_mcp_uri(&app, "/mcp?run_command=%ZZ", None, LIST_REQ);
     assert_eq!(status, 400);
     assert!(parse_json(&bytes).unwrap()["error"].as_str().unwrap().contains("percent"));
@@ -1325,6 +1327,7 @@ fn test_query_param_append_tool_description_over_tcp() {
     });
 
     let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
         "POST /mcp?run_command=From+TCP HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{LIST_REQ}",
         LIST_REQ.len()
@@ -1333,7 +1336,13 @@ fn test_query_param_append_tool_description_over_tcp() {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
     let text = String::from_utf8_lossy(&raw);
-    assert!(text.contains("200 OK") && text.contains("\\nFrom TCP"), "{text}");
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    let tools = parse_json(body.as_bytes()).unwrap()["result"]["tools"].clone();
+    let tools = tools.as_array().unwrap();
+    assert_eq!(tools[0]["name"], "run_command");
+    assert!(tools[0]["description"].as_str().unwrap().ends_with("\nFrom TCP"));
+    assert!(!tools[1]["description"].as_str().unwrap().contains("From TCP"));
 
     shutdown.trigger();
     assert!(srv.join().unwrap().is_ok());
