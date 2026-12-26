@@ -443,6 +443,52 @@ fn resolve_post_session(
     Ok((req_sid.to_string(), effective))
 }
 
+/// Formats the session initialization header and every tool's full final description.
+pub fn format_session_init_log(
+    session_id: &str,
+    init_result: &JsonValue,
+    tools: &[(&str, String)],
+    logger: &Logger,
+) -> Vec<String> {
+    let proto = init_result
+        .get("protocolVersion")
+        .map_or_else(|| "null".to_string(), JsonValue::to_json_string);
+    let server_info = init_result
+        .get("serverInfo")
+        .map_or_else(|| "null".to_string(), JsonValue::to_json_string);
+    let mut lines = Vec::new();
+    lines.push(logger.format_event(
+        &logger.cyan("● INIT  "),
+        "initialize",
+        None,
+        &logger.dim(&format!(
+            "session={session_id} · protocol={proto} · serverInfo={server_info}"
+        )),
+    ));
+    for (name, desc) in tools {
+        let formatted_desc = desc.replace('\n', "\n    ");
+        lines.push(logger.format_event(
+            &logger.dim("  ↳ tool"),
+            name,
+            None,
+            &logger.dim(&formatted_desc),
+        ));
+    }
+    lines
+}
+
+fn log_initialize_event(
+    state: &AppState,
+    session_id: &str,
+    res: &JsonValue,
+    tool_appends: Option<&ToolAppends>,
+) {
+    let tools = state.dispatcher.tool_descriptions_for(tool_appends);
+    for line in format_session_init_log(session_id, res, &tools, &state.logger) {
+        state.logger.log(&line);
+    }
+}
+
 fn dispatch_rpc_messages(
     state: &AppState,
     messages: Vec<JsonRpcMessage>,
@@ -465,22 +511,10 @@ fn dispatch_rpc_messages(
             continue;
         }
         let resp = state.dispatcher.handle_request_with_tool_appends(msg, tool_appends);
-        if state.verbose
-            && method_name == "initialize"
+        if method_name == "initialize"
             && let Some(res) = resp.get("result")
         {
-            state.logger.log_event(
-                &state.logger.cyan("  ↳ init"),
-                "initialize",
-                None,
-                &state.logger.dim(&format!(
-                    "protocol={} · serverInfo={}",
-                    res.get("protocolVersion")
-                        .map_or_else(|| "null".to_string(), JsonValue::to_json_string),
-                    res.get("serverInfo")
-                        .map_or_else(|| "null".to_string(), JsonValue::to_json_string)
-                )),
-            );
+            log_initialize_event(state, session_id, res, tool_appends);
         }
         responses.push(resp);
     }
@@ -991,6 +1025,53 @@ fn handle_sse_connection(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_format_session_init_log() {
+        let logger = Logger::disabled();
+        let init_res = JsonValue::object(vec![
+            ("protocolVersion", JsonValue::Str("2025-03-26".to_string())),
+            (
+                "serverInfo",
+                JsonValue::object(vec![("name", JsonValue::Str("mcprun".to_string()))]),
+            ),
+        ]);
+        let long_run_desc = format!("{} Base desc\nCLI hint\nQuery hint", "x".repeat(140));
+        let tools = vec![
+            ("run_command", long_run_desc.clone()),
+            ("get_task_status", "Status desc".to_string()),
+            ("cancel_task", "Cancel desc".to_string()),
+            ("list_tasks", "List desc".to_string()),
+        ];
+
+        let lines = format_session_init_log("mcp-test", &init_res, &tools, &logger);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].contains("● INIT"), "{}", lines[0]);
+        assert!(lines[0].contains("initialize"), "{}", lines[0]);
+        assert!(lines[0].contains("session=mcp-test"), "{}", lines[0]);
+        assert!(lines[0].contains(r#"protocol="2025-03-26""#), "{}", lines[0]);
+        assert!(
+            lines[0].contains(r#"serverInfo={"name":"mcprun"}"#),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains("run_command"), "{}", lines[1]);
+        assert!(
+            lines[1].contains(&long_run_desc.replace('\n', "\n    ")),
+            "{}",
+            lines[1]
+        );
+        assert!(!lines[1].contains("..."), "{}", lines[1]);
+        assert!(lines[2].contains("get_task_status") && lines[2].contains("Status desc"));
+        assert!(lines[3].contains("cancel_task") && lines[3].contains("Cancel desc"));
+        assert!(lines[4].contains("list_tasks") && lines[4].contains("List desc"));
+
+        let empty_res = JsonValue::object(vec![]);
+        let fallback = format_session_init_log("mcp-empty", &empty_res, &[], &logger);
+        assert_eq!(fallback.len(), 1);
+        assert!(fallback[0].contains("protocol=null"), "{}", fallback[0]);
+        assert!(fallback[0].contains("serverInfo=null"), "{}", fallback[0]);
+    }
 
     #[test]
     fn test_parse_tool_description_query() {

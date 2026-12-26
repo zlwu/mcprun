@@ -175,6 +175,20 @@ impl McpDispatcher {
         }
     }
 
+    /// Returns every tool's final resolved description (server-level appends plus per-request `extra`).
+    pub fn tool_descriptions_for(
+        &self,
+        extra: Option<&BTreeMap<String, String>>,
+    ) -> Vec<(&'static str, String)> {
+        match extra.filter(|m| !m.is_empty()) {
+            None => build_tool_descriptions(self.tasks.shell(), &self.tool_description_appends),
+            Some(extra) => {
+                let merged = merge_tool_description_appends(&self.tool_description_appends, extra);
+                build_tool_descriptions(self.tasks.shell(), &merged)
+            }
+        }
+    }
+
     fn handle_initialize(&self, id: Option<JsonValue>, params: Option<&JsonValue>) -> JsonValue {
         let proto_ver = params
             .and_then(|p| p.get("protocolVersion"))
@@ -367,30 +381,51 @@ const GET_TASK_STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"task_id"
 const CANCEL_TASK_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string","description":"Task ID to cancel."}},"required":["task_id"]}"#;
 const LIST_TASKS_SCHEMA: &str = r#"{"type":"object","properties":{"status":{"type":"string","description":"Status filter: all, active, queued, running, done, failed, or cancelled.","enum":["all","active","queued","running","done","failed","cancelled"]},"limit":{"type":"integer","description":"Max tasks to return (default 20, max 100).","default":20,"minimum":1,"maximum":100}}}"#;
 
-fn append_tool_def(
-    out: &mut String,
-    first: bool,
+const TOOL_SCHEMAS: [&str; 4] = [
+    RUN_COMMAND_SCHEMA,
+    GET_TASK_STATUS_SCHEMA,
+    CANCEL_TASK_SCHEMA,
+    LIST_TASKS_SCHEMA,
+];
+
+fn resolve_tool_description(
     name: &str,
     base_desc: &str,
-    schema_json: &str,
     extra_descriptions: &BTreeMap<String, String>,
-) {
-    out.push_str(if first { "{\"name\":" } else { ",{\"name\":" });
-    write_escaped_str(out, name);
-    out.push_str(",\"description\":");
+) -> String {
     if let Some(extra) = extra_descriptions
         .get(name)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        let mut combined = String::with_capacity(base_desc.len() + 1 + extra.len());
-        combined.push_str(base_desc);
-        combined.push('\n');
-        combined.push_str(extra);
-        write_escaped_str(out, &combined);
+        format!("{base_desc}\n{extra}")
     } else {
-        write_escaped_str(out, base_desc);
+        base_desc.to_string()
     }
+}
+
+/// Returns `(tool_name, final_description)` pairs for all exposed MCP tools in declaration order.
+pub fn build_tool_descriptions(
+    shell: &ShellCommand,
+    extra_descriptions: &BTreeMap<String, String>,
+) -> Vec<(&'static str, String)> {
+    let run_desc = run_command_description(shell);
+    let base = [
+        ("run_command", run_desc.as_str()),
+        ("get_task_status", GET_TASK_STATUS_DESC),
+        ("cancel_task", CANCEL_TASK_DESC),
+        ("list_tasks", LIST_TASKS_DESC),
+    ];
+    base.into_iter()
+        .map(|(name, desc)| (name, resolve_tool_description(name, desc, extra_descriptions)))
+        .collect()
+}
+
+fn append_tool_def(out: &mut String, first: bool, name: &str, desc: &str, schema_json: &str) {
+    out.push_str(if first { "{\"name\":" } else { ",{\"name\":" });
+    write_escaped_str(out, name);
+    out.push_str(",\"description\":");
+    write_escaped_str(out, desc);
     out.push_str(",\"annotations\":");
     out.push_str(TOOL_ANNOTATIONS);
     out.push_str(",\"inputSchema\":");
@@ -402,17 +437,14 @@ pub fn build_tool_definitions_json(
     shell: &ShellCommand,
     extra_descriptions: &BTreeMap<String, String>,
 ) -> String {
-    let run_desc = run_command_description(shell);
-    let tools = [
-        ("run_command", run_desc.as_str(), RUN_COMMAND_SCHEMA),
-        ("get_task_status", GET_TASK_STATUS_DESC, GET_TASK_STATUS_SCHEMA),
-        ("cancel_task", CANCEL_TASK_DESC, CANCEL_TASK_SCHEMA),
-        ("list_tasks", LIST_TASKS_DESC, LIST_TASKS_SCHEMA),
-    ];
-    let mut out = String::with_capacity(2048);
+    let mut out = String::new();
     out.push('[');
-    for (idx, (name, desc, schema)) in tools.into_iter().enumerate() {
-        append_tool_def(&mut out, idx == 0, name, desc, schema, extra_descriptions);
+    for (idx, ((name, desc), schema)) in build_tool_descriptions(shell, extra_descriptions)
+        .into_iter()
+        .zip(TOOL_SCHEMAS)
+        .enumerate()
+    {
+        append_tool_def(&mut out, idx == 0, name, &desc, schema);
     }
     out.push(']');
     out
@@ -612,6 +644,60 @@ mod tests {
         assert_eq!(with[2], base[2]);
         assert_eq!(with[3], format!("{}\nq-only", base[3]));
         assert_eq!(descs(None), base);
+    }
+
+    #[test]
+    fn test_build_tool_descriptions_and_dispatcher_view() {
+        let bash = ShellCommand {
+            bin: "/bin/bash".into(),
+            flag: "-lc".into(),
+        };
+        let sh = ShellCommand {
+            bin: "/bin/sh".into(),
+            flag: "-c".into(),
+        };
+        let names = |d: &[(&str, String)]| d.iter().map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+        let empty = BTreeMap::new();
+        let base = build_tool_descriptions(&bash, &empty);
+        assert_eq!(
+            names(&base),
+            ["run_command", "get_task_status", "cancel_task", "list_tasks"]
+        );
+        assert!(base[0].1.contains("bash -lc (3.2+)"));
+        assert!(build_tool_descriptions(&sh, &empty)[0].1.contains("/bin/sh -c"));
+        assert_eq!(base[1].1, GET_TASK_STATUS_DESC);
+
+        let extra = BTreeMap::from([
+            ("run_command".to_string(), " hint ".to_string()),
+            ("list_tasks".to_string(), "   ".to_string()),
+        ]);
+        let with = build_tool_descriptions(&bash, &extra);
+        assert_eq!(with[0].1, format!("{}\nhint", base[0].1));
+        assert_eq!(with[3].1, base[3].1);
+
+        let mgr = Arc::new(TaskManager::new(TaskConfig {
+            shell: sh,
+            default_timeout_sec: 10,
+            max_concurrent: 2,
+            max_tasks: 10,
+            task_ttl: Duration::from_secs(60),
+            filter: CommandFilter::new(false, &[]).unwrap(),
+            logger: Logger::disabled(),
+            verbose: false,
+        }));
+        let cli = BTreeMap::from([("cancel_task".to_string(), "cli".to_string())]);
+        let d = McpDispatcher::with_options(mgr, "mcprun".into(), DEFAULT_INSTRUCTIONS.into(), &cli);
+        let plain = d.tool_descriptions_for(None);
+        assert_eq!(plain[2].1, format!("{CANCEL_TASK_DESC}\ncli"));
+        assert_eq!(d.tool_descriptions_for(Some(&BTreeMap::new())), plain);
+        let query = BTreeMap::from([
+            ("cancel_task".to_string(), "query".to_string()),
+            ("run_command".to_string(), "q2".to_string()),
+        ]);
+        let layered = d.tool_descriptions_for(Some(&query));
+        assert_eq!(layered[2].1, format!("{CANCEL_TASK_DESC}\ncli\nquery"));
+        assert_eq!(layered[0].1, format!("{}\nq2", plain[0].1));
+        assert_eq!(layered[1].1, plain[1].1);
     }
 
     #[test]
